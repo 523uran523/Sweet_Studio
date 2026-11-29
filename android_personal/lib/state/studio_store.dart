@@ -450,6 +450,11 @@ class StudioStore extends ChangeNotifier {
     await loadAll();
   }
 
+  Future<List<FefoPreview>> previewProductionRun({
+    required String recipeId,
+    required double plannedGrams,
+  }) => db.previewProductionRun(recipeId: recipeId, plannedGrams: plannedGrams);
+
   Future<ProductionRun> completeProductionRun({
     required String recipeId,
     required double plannedGrams,

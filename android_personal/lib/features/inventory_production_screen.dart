@@ -4,7 +4,17 @@ import '../core/money_format.dart';
 import '../core/units.dart';
 import '../data/models.dart';
 import '../state/studio_store.dart';
+import '../theme/soft_atelier.dart';
 import '../ui/atelier_widgets.dart';
+
+const Map<MovementKind, String> _movementKindLabels = {
+  MovementKind.receipt: 'Приход',
+  MovementKind.issue: 'Списание',
+  MovementKind.adjustment: 'Корректировка',
+  MovementKind.productionIn: 'Выпуск в кладовую',
+  MovementKind.productionOut: 'Списание в производство',
+  MovementKind.sale: 'Продажа',
+};
 
 class InventoryProductionScreen extends StatefulWidget {
   const InventoryProductionScreen({super.key});
@@ -159,6 +169,9 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
           final lots = store.stockLots
               .where((l) => l.itemId == item.id && l.remainingQty > 0)
               .toList();
+          final itemMovements = store.stockMovements
+              .where((m) => m.itemId == item.id)
+              .toList();
 
           return Padding(
             padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
@@ -238,6 +251,22 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
                           ],
                         ),
                       ),
+                      const SizedBox(height: 6),
+                    ],
+                  const SizedBox(height: 14),
+                  const Text(
+                    'История движений',
+                    style: TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                  const SizedBox(height: 8),
+                  if (itemMovements.isEmpty)
+                    Text(
+                      'Движений по позиции пока нет.',
+                      style: TextStyle(color: p.textMuted),
+                    )
+                  else
+                    for (final movement in itemMovements) ...[
+                      _buildMovementCard(movement, p, curr),
                       const SizedBox(height: 6),
                     ],
                 ],
@@ -736,12 +765,55 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
             FilledButton(
               onPressed: () async {
                 try {
+                  final planned = double.tryParse(plannedCtrl.text.replaceAll(',', '.')) ?? 0;
+                  final actual = double.tryParse(actualCtrl.text.replaceAll(',', '.')) ?? 0;
+                  if (!actual.isFinite || actual <= 0) {
+                    throw StateError('Фактический выход должен быть больше нуля.');
+                  }
+                  final preview = await store.previewProductionRun(
+                    recipeId: recipeId, plannedGrams: planned,
+                  );
+                  if (!ctx.mounted) return;
+                  final shortage = preview.any((p) => p.availableQty + 1e-6 < p.requiredQty);
+                  final confirmed = await showDialog<bool>(
+                    context: ctx,
+                    builder: (dialogCtx) => AlertDialog(
+                      title: const Text('Проверка перед выпуском'),
+                      content: SingleChildScrollView(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text('Оценка по текущим остаткам. При проведении остатки проверяются повторно.'),
+                            for (final need in preview) ...[
+                              const SizedBox(height: 12),
+                              Text('${need.item.name}: нужно ${formatQty(need.requiredQty, need.item.unit)}, доступно ${formatQty(need.availableQty, need.item.unit)}',
+                                  style: const TextStyle(fontWeight: FontWeight.bold)),
+                              if (need.availableQty + 1e-6 < need.requiredQty)
+                                Text('Не хватает ${formatQty(need.requiredQty - need.availableQty, need.item.unit)}',
+                                    style: TextStyle(color: Theme.of(dialogCtx).colorScheme.error)),
+                              if (need.expiredCount > 0)
+                                Text('Просроченных партий исключено: ${need.expiredCount}'),
+                              for (final allocation in need.allocations)
+                                Text('${allocation.lot.lotCode}: ${formatQty(allocation.qty, need.item.unit)} — ${formatMoneyCents(allocation.costCents, currencySymbol: store.profile.currencySymbol)}'),
+                            ],
+                            const SizedBox(height: 12),
+                            Text('${shortage ? 'Стоимость доступного сырья (неполная)' : 'Оценка сырья'}: ${formatMoneyCents(preview.fold<int>(0, (sum, p) => sum + p.costCents), currencySymbol: store.profile.currencySymbol)}'),
+                          ],
+                        ),
+                      ),
+                      actions: [
+                        TextButton(onPressed: () => Navigator.pop(dialogCtx, false), child: const Text('Назад')),
+                        if (!shortage)
+                          FilledButton(onPressed: () => Navigator.pop(dialogCtx, true), child: const Text('Подтвердить выпуск')),
+                      ],
+                    ),
+                  );
+                  if (confirmed != true || !ctx.mounted) return;
                   await store.completeProductionRun(
                     recipeId: recipeId,
-                    plannedGrams:
-                        double.tryParse(plannedCtrl.text.replaceAll(',', '.')) ?? 0,
-                    actualGrams:
-                        double.tryParse(actualCtrl.text.replaceAll(',', '.')) ?? 0,
+                    plannedGrams: planned,
+                    actualGrams: actual,
                     expiresAt: expiresAt,
                   );
                   if (ctx.mounted) {
@@ -759,6 +831,149 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
         ),
       ),
     );
+  }
+
+  String _formatMovementDate(String iso) {
+    final parsed = DateTime.tryParse(iso);
+    if (parsed != null) {
+      final local = parsed.isUtc ? parsed.toLocal() : parsed;
+      String two(int value) => value.toString().padLeft(2, '0');
+      final date = '${two(local.day)}.${two(local.month)}.${local.year}';
+      return iso.contains('T')
+          ? '$date ${two(local.hour)}:${two(local.minute)}'
+          : date;
+    }
+    final dateOnly = iso.length >= 10 ? iso.substring(0, 10) : iso;
+    final parts = dateOnly.split('-');
+    if (parts.length == 3) return '${parts[2]}.${parts[1]}.${parts[0]}';
+    return dateOnly;
+  }
+
+  String _movementSign(StockMovement movement) {
+    switch (movement.kind) {
+      case MovementKind.receipt:
+      case MovementKind.productionIn:
+        return '+';
+      case MovementKind.issue:
+      case MovementKind.productionOut:
+      case MovementKind.sale:
+        return '−';
+      case MovementKind.adjustment:
+        // The stored adjustment quantity is unsigned and the free-text reason
+        // is not a reliable indicator of direction.
+        return '';
+    }
+  }
+
+  IconData _movementIcon(MovementKind kind) {
+    switch (kind) {
+      case MovementKind.receipt:
+        return Icons.add_box_outlined;
+      case MovementKind.issue:
+        return Icons.remove_circle_outline;
+      case MovementKind.adjustment:
+        return Icons.tune;
+      case MovementKind.productionIn:
+        return Icons.inventory_2_outlined;
+      case MovementKind.productionOut:
+        return Icons.outbox_outlined;
+      case MovementKind.sale:
+        return Icons.shopping_bag_outlined;
+    }
+  }
+
+  Widget _buildMovementCard(
+    StockMovement movement,
+    AtelierPalette p,
+    String curr,
+  ) {
+    final sign = _movementSign(movement);
+    final Color color = sign == '+'
+        ? p.success
+        : sign == '−'
+            ? p.danger
+            : p.textMuted;
+    final label = _movementKindLabels[movement.kind] ?? movement.kind.name;
+    final qtyPrefix = sign.isEmpty ? '' : '$sign ';
+    final qty = '$qtyPrefix${formatQty(movement.qty, movement.unit)}';
+    final details = <String>[
+      if (movement.reason != null && movement.reason!.trim().isNotEmpty)
+        movement.reason!.trim(),
+      if (movement.totalCents > 0)
+        formatMoneyCents(movement.totalCents, currencySymbol: curr),
+      if (movement.occurredAt.isNotEmpty)
+        _formatMovementDate(movement.occurredAt),
+    ].join(' · ');
+
+    return AtelierCard(
+      padding: const EdgeInsets.all(10),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(_movementIcon(movement.kind), size: 18, color: color),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  movement.itemName,
+                  style: const TextStyle(fontWeight: FontWeight.w700),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  '$label · $qty',
+                  style: TextStyle(fontSize: 12, color: p.textMuted),
+                ),
+                if (details.isNotEmpty)
+                  Text(
+                    details,
+                    style: TextStyle(fontSize: 11, color: p.textMuted),
+                  ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _confirmReverseProduction(
+    BuildContext context,
+    StudioStore store,
+    ProductionRun run,
+  ) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Сторнировать выпуск?'),
+        content: Text(
+          'Выпуск «${run.recipeTitle}» будет отменён: готовая партия спишется, '
+          'а сырьё вернётся на склад по партиям. Отменить это действие нельзя.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Отмена'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Сторнировать'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    try {
+      await store.reverseProductionRun(run.id);
+      if (context.mounted) {
+        showAtelierMessage(context, 'Выпуск сторнирован, сырьё возвращено.');
+      }
+    } catch (e) {
+      if (context.mounted) {
+        showAtelierMessage(context, '$e', isError: true);
+      }
+    }
   }
 
   @override
@@ -935,6 +1150,33 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
             ),
             const SizedBox(height: 8),
           ],
+        const SizedBox(height: 18),
+        Row(
+          children: [
+            const Expanded(
+              child: Text(
+                'История движений',
+                style: TextStyle(fontWeight: FontWeight.w700),
+              ),
+            ),
+            if (store.stockMovements.isNotEmpty)
+              Text(
+                '${store.stockMovements.length}',
+                style: TextStyle(fontSize: 12, color: p.textMuted),
+              ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        if (store.stockMovements.isEmpty)
+          Text(
+            'Движений по кладовой пока нет.',
+            style: TextStyle(color: p.textMuted),
+          )
+        else
+          for (final movement in store.stockMovements) ...[
+            _buildMovementCard(movement, p, curr),
+            const SizedBox(height: 6),
+          ],
       ],
     );
   }
@@ -1048,18 +1290,7 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
               ),
               if (run.status == ProductionStatus.completed)
                 TextButton(
-                  onPressed: () async {
-                    try {
-                      await store.reverseProductionRun(run.id);
-                      if (ctx.mounted) {
-                        showAtelierMessage(ctx, 'Выпуск сторнирован, сырьё возвращено.');
-                      }
-                    } catch (e) {
-                      if (ctx.mounted) {
-                        showAtelierMessage(ctx, '$e', isError: true);
-                      }
-                    }
-                  },
+                  onPressed: () => _confirmReverseProduction(ctx, store, run),
                   child: const Text('Сторно'),
                 )
               else

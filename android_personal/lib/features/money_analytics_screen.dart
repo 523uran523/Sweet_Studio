@@ -17,12 +17,58 @@ class MoneyAnalyticsScreen extends StatefulWidget {
 class _MoneyAnalyticsScreenState extends State<MoneyAnalyticsScreen> {
   int _tab = 0; // 0 = Финансы, 1 = Аналитика
   int _periodDays = 30;
+  TransactionKind? _txFilter; // null = все операции
 
   bool _inPeriod(String iso) {
     if (_periodDays == 0) return true;
     final start = addDaysIso(todayIsoDate(), -(_periodDays - 1));
     final dateOnly = iso.length >= 10 ? iso.substring(0, 10) : iso;
     return dateOnly.compareTo(start) >= 0;
+  }
+
+  String _formatTxDate(String iso) {
+    final dateOnly = iso.length >= 10 ? iso.substring(0, 10) : iso;
+    final parts = dateOnly.split('-');
+    if (parts.length == 3) return '${parts[2]}.${parts[1]}.${parts[0]}';
+    return dateOnly;
+  }
+
+  String _txFilterLabel(TransactionKind? kind) => switch (kind) {
+    null => 'Все',
+    TransactionKind.income => 'Доход',
+    TransactionKind.expense => 'Расход',
+    TransactionKind.transfer => 'Перевод',
+    TransactionKind.reversal => 'Сторно',
+  };
+
+  Future<bool> _confirmReverse(
+    BuildContext context,
+    MoneyTransaction tx,
+    String curr,
+    bool hide,
+  ) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Сторнировать операцию?'),
+        content: Text(
+          '«${tx.category}» на '
+          '${formatMoneyCents(tx.amountCents, hide: hide, currencySymbol: curr)} '
+          'будет отменена обратной проводкой по счёту «${tx.accountName}».',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Отмена'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Сторнировать'),
+          ),
+        ],
+      ),
+    );
+    return ok ?? false;
   }
 
   Future<void> _openNewAccountDialog(BuildContext context) async {
@@ -271,6 +317,9 @@ class _MoneyAnalyticsScreenState extends State<MoneyAnalyticsScreen> {
     bool hide,
   ) {
     final reversedIds = netCashTotals(store.moneyTransactions).reversedIds;
+    final visibleTx = _txFilter == null
+        ? store.moneyTransactions
+        : store.moneyTransactions.where((t) => t.kind == _txFilter).toList();
 
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 96),
@@ -329,8 +378,28 @@ class _MoneyAnalyticsScreenState extends State<MoneyAnalyticsScreen> {
           ],
         ),
         const SizedBox(height: 16),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            for (final opt in <TransactionKind?>[
+              null,
+              TransactionKind.income,
+              TransactionKind.expense,
+              TransactionKind.transfer,
+            ])
+              ChoiceChip(
+                label: Text(_txFilterLabel(opt)),
+                selected: _txFilter == opt,
+                onSelected: (_) => setState(() => _txFilter = opt),
+              ),
+          ],
+        ),
+        const SizedBox(height: 12),
         SectionHeader(
-          title: 'Журнал операций (${store.moneyTransactions.length})',
+          title: _txFilter == null
+              ? 'Журнал операций (${visibleTx.length})'
+              : 'Журнал операций (${visibleTx.length} из ${store.moneyTransactions.length})',
         ),
         const SizedBox(height: 8),
         if (store.moneyTransactions.isEmpty)
@@ -340,8 +409,10 @@ class _MoneyAnalyticsScreenState extends State<MoneyAnalyticsScreen> {
             description:
                 'Фиксируйте оплаты заказов, закупки сырья и переводы между счетами.',
           )
+        else if (visibleTx.isEmpty)
+          const Text('Операций выбранного типа пока нет.')
         else
-          for (final tx in store.moneyTransactions) ...[
+          for (final tx in visibleTx) ...[
             AtelierCard(
               child: Row(
                 children: [
@@ -359,7 +430,13 @@ class _MoneyAnalyticsScreenState extends State<MoneyAnalyticsScreen> {
                           ),
                         ),
                         Text(
-                          '${tx.accountName}${tx.note != null && tx.note!.isNotEmpty ? ' · ${tx.note}' : ''}',
+                          [
+                            if (tx.occurredAt.isNotEmpty)
+                              _formatTxDate(tx.occurredAt),
+                            tx.accountName,
+                            if (tx.note != null && tx.note!.isNotEmpty)
+                              tx.note!,
+                          ].join(' · '),
                           style: TextStyle(fontSize: 12, color: p.textMuted),
                         ),
                       ],
@@ -389,6 +466,13 @@ class _MoneyAnalyticsScreenState extends State<MoneyAnalyticsScreen> {
                             minimumSize: const Size(0, 28),
                           ),
                           onPressed: () async {
+                            final confirmed = await _confirmReverse(
+                              context,
+                              tx,
+                              curr,
+                              hide,
+                            );
+                            if (!confirmed) return;
                             try {
                               await store.reverseMoneyTransaction(tx.id);
                             } catch (e) {

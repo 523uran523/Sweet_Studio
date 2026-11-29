@@ -1,17 +1,81 @@
-# sweet_studio_personal
+# SweetStudio Personal (Android, 100% офлайн)
 
-A new Flutter project.
+> **Проверка после исправлений 2026-11-29:** `flutter analyze --no-pub` — без замечаний; `flutter test --no-pub` — 20 тестов прошли. Debug APK собран через Gradle, установлен на TECNO AE11 и открыт экран первого запуска; рабочие сценарии на телефоне ещё не проверены. Исправлены откат при ошибках восстановления, привязка сторно к выпуску, защита проведённых заказов и переполнение таймера. Аварийное прерывание восстановления по-прежнему не покрыто автоматическим восстановлением при старте. Списания заказа используют текущий рецепт, а отчёт о выручке — плановую дату; автоматического расписания уведомлений нет. До исправления этих ограничений приложение не считать готовым к работе с важными данными.
 
-## Getting Started
+> **Проверка 2026-11-29:** `flutter analyze --no-pub` завершился без замечаний; 13 тестов в четырёх наборах (кроме `widget_test.dart`) прошли. Полный прогон остановлен после длительного ожидания на widget-тесте. Сборка debug APK остановлена во время Gradle, результат не получен; установка и проверка на телефоне не проводились. Сведения на 2026-11-28 ниже сохранены как история состояния архива.
+>
+> **Риск восстановления:** при ошибке чтения существующих фотографий во время подготовки восстановления обработчик может очистить медиакаталог и вернуть лишь уже прочитанные файлы; при аварийном завершении после замены базы согласованность базы и фотографий также не гарантирована. Ошибки отката подавляются. До исправления и испытаний на копиях не использовать восстановление для важных данных. См. `lib/core/backup_service.dart`, `restoreFromInspection`.
 
-This project is a starting point for a Flutter application.
+Автономное Android-приложение для одного кондитера / домашней кондитерской.
+Все данные хранятся локально на устройстве в SQLite (`sweet_studio.db`) и приватном каталоге медиафайлов (`media/`), без входа, регистрации, сервера и интернета.
 
-A few resources to get you started if this is your first Flutter project:
+---
 
-- [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
-- [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Flutter learning resources](https://docs.flutter.dev/reference/learning-resources)
+## Статус проверки (честная сводка на 2026-11-28)
 
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+### Что написано в коде (`android_personal/`)
+- **Исходный код приложения (`lib/`, 24 файла):**
+  - `lib/core/`: `units.dart`, `calculator_core.dart`, `orders_core.dart`, `work_recurrence.dart`, `money_format.dart`, `notifications_core.dart`, `media_store.dart`, `pdf_exporter.dart`, `backup_service.dart`.
+  - `lib/data/`: `models.dart`, `app_database.dart` (схема SQLite v1, транзакции FEFO, производство, закупки, оплаты/депозиты/возвраты, сторно, демо-набор и сброс), `draft_storage.dart`.
+  - `lib/state/studio_store.dart`, `lib/theme/soft_atelier.dart`, `lib/ui/atelier_widgets.dart`, `lib/main.dart`.
+  - `lib/features/`: `onboarding_screen.dart`, `shell_screen.dart`, `dashboard_screen.dart`, `work_hub_screen.dart`, `orders_clients_screen.dart`, `recipes_calculator_screen.dart`, `inventory_production_screen.dart`, `money_analytics_screen.dart`, `settings_help_screen.dart`.
+- **Написанные тесты (`test/`, 5 файлов):**
+  - `calculator_and_units_test.dart`, `orders_and_recurrence_test.dart`, `database_workflows_test.dart`, `backup_restore_test.dart`, `widget_test.dart`.
+- **Ассеты и конфигурация Android:** `pubspec.yaml`, `android/app/build.gradle.kts` (`minSdk = 24`, Java 17 + `coreLibraryDesugaring`), `AndroidManifest.xml`, шрифты `LiberationSans-{Regular,Bold}.ttf`, `assets/icon.png` и `mipmap/launcher_icon`.
+
+### Что НЕ тестировалось и НЕ проверялось
+1. **Не запускались `flutter pub get`, `flutter analyze` и `flutter test`:** в текущей среде сборка/установка SDK была остановлена пользователем до завершения, поэтому весь Dart-код и все 5 тестовых наборов в `test/` **ещё ни разу не компилировались и не прогонялись**. Возможны мелкие ошибки компиляции или несовпадения сигнатур версий пакетов (`archive`, `share_plus`, `file_picker`, `flutter_local_notifications`, `sqflite`).
+2. **Не выполнялась сборка APK (`flutter build apk`):** Gradle-сборка Android и подпись release-APK (keystore) не проверялись.
+3. **Не тестировалось на реальном Android-устройстве или эмуляторе:**
+   - запросы системных разрешений (`POST_NOTIFICATIONS`, доступ к галерее `image_picker`, выбор `.zip` через `file_picker`);
+   - открытие и отправка PDF/ZIP через `open_filex` и `share_plus`;
+   - поведение клавиатуры, скролла и вёрстки на разных реальных диагоналях/DPI смартфонов и на увеличенном системном шрифте;
+   - реальное восстановление `.zip` бэкапа поверх живой базы SQLite на устройстве.
+
+---
+
+## Реализованные модули (по ТЗ `docs/Sweet_Studio_Android_TZ.md`)
+
+1. **Онбординг и Главная (`Dashboard`)**
+   - Выбор названия, подписи для документов и одной из 4 тем Soft Atelier («Ягодный крем», «Ваниль и фисташка», «Фарфор», «Тёмный шоколад»).
+   - Разделение чистой базы и демо-данных (сброс демо в 1 нажатие).
+   - Карточки показателей за период, ближайшие выдачи, уведомления и постоянный таймер работы на кухне.
+2. **Работа (`WorkHub`)**
+   - Единый список задач и выдач заказов: Список, Канбан и Месячный календарь.
+   - Фильтры «Все / Сегодня / Просроченные», повторяющиеся задачи (ежедневно / еженедельно / раз в 2 недели / ежемесячно).
+3. **Заказы и Клиенты**
+   - Мультипозиционные заказы с фиксацией исторической цены/себестоимости.
+   - Автосохранение черновика заказа (`SharedPreferences`).
+   - Предоплаты, доплаты, депозиты клиентов, возвраты и однократное списание по FEFO.
+   - Экспорт и шаринг кириллических PDF (Счёт-смета / Акт) формата A4 со шрифтом `LiberationSans`.
+4. **Рецепты и Калькулятор**
+   - Фото рецептов в приватном хранилище `media/` (`image_picker`).
+   - Подрецепты с проверкой на циклы, упёк (брутто/выход), разделение съедобной массы и упаковки, потери при обработке.
+   - Интерактивный калькулятор (наценка / целевая маржа / фикс. цена, комиссии, брак, точка безубыточности, ROI) с сохранением в рецепт.
+5. **Кладовая, Закупки и Производство**
+   - Партионный учёт FEFO с запретом отрицательных остатков и списания просроченных партий.
+   - Приход, списание брака/просрочки, инвентаризация/сверка.
+   - Закупки с оприходованием и однократным списанием оплаты со счёта.
+   - Выпуск полуфабрикатов и готовых изделий с атомарным списанием сырья и безопасным сторно.
+6. **Финансы и Аналитика**
+   - Локальные счета, приходы, расходы, переводы и идемпотентное сторно (в копейках).
+   - Явное разделение «Денежный поток (Касса)» и «Признанная выручка (Выданные/закрытые заказы)».
+7. **Настройки, Резервная копия (.zip) и Справка**
+   - Экспорт ZIP (`manifest.json` + SQLite + `media/*` + SHA-256 контрольные суммы).
+   - Предпроверка архива (SHA-256 + `PRAGMA integrity_check`) до замены данных и безопасный откат при сбое.
+   - Локальные уведомления Android (`POST_NOTIFICATIONS`) с фолбэком внутри приложения и локальная справка.
+
+---
+
+## Что нужно запустить локально для проверки и сборки APK
+
+```bash
+cd android_personal
+flutter pub get
+dart run flutter_launcher_icons   # при необходимости обновить иконки
+flutter analyze
+flutter test
+flutter build apk --debug         # быстрая тестовая сборка APK
+flutter build apk --release       # релизная сборка (потребуется signing config для публикации)
+```
+Готовый APK после успешной сборки сохраняется в `android_personal/build/app/outputs/flutter-apk/`.

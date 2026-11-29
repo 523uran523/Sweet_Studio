@@ -20,12 +20,62 @@ android {
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        // Build for ARM64 only — covers all modern Android phones
+        ndk {
+            abiFilters.add("arm64-v8a")
+        }
     }
 
     buildTypes {
         release {
             signingConfig = signingConfigs.getByName("debug")
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+            ndk {
+                abiFilters += "arm64-v8a"
+            }
         }
+        debug {
+            isMinifyEnabled = false
+            ndk {
+                abiFilters += "arm64-v8a"
+            }
+        }
+    }
+
+    // Disable lint to avoid FileSystemException on large APKs
+    lint {
+        checkReleaseBuilds = false
+        abortOnError = false
+    }
+
+    // Exclude non-ARM ABIs and large debug-only libraries
+    packaging {
+        resources.excludes.addAll(listOf(
+            "META-INF/DEPENDENCIES",
+            "META-INF/LICENSE",
+            "META-INF/LICENSE.txt",
+            "META-INF/NOTICE",
+            "META-INF/NOTICE.txt",
+            "META-INF/*.kotlin_module",
+            "META-INF/multi-release/*",
+            "kotlin/*",
+            "debug/*",
+            "release/*",
+            "profile/*",
+            "com/android/tools/external/lib/*",
+            "lib/*/libclang*.so",
+            "lib/*/libLLVM*.so"
+        ))
+        jniLibs.excludes.addAll(listOf(
+            "lib/x86_64/**",
+            "lib/armeabi-v7a/**",
+            "lib/armeabi/**"
+        ))
     }
 }
 

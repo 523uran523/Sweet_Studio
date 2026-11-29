@@ -1,6 +1,5 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
@@ -15,6 +14,36 @@ class BackupValidationException implements Exception {
 
   @override
   String toString() => message;
+}
+
+class BackupRestoreException implements Exception {
+  BackupRestoreException(
+    this.message, {
+    required this.cause,
+    required this.causeStackTrace,
+    required this.rollbackError,
+    required this.rollbackStackTrace,
+    this.recoveryDirectory,
+  });
+
+  final String message;
+  final Object cause;
+  final StackTrace causeStackTrace;
+  final Object rollbackError;
+  final StackTrace rollbackStackTrace;
+  final String? recoveryDirectory;
+
+  @override
+  String toString() {
+    final buffer = StringBuffer(message)
+      ..write('\nИсходная ошибка: $cause')
+      ..write('\nОшибка отката: $rollbackError');
+    final dir = recoveryDirectory;
+    if (dir != null) {
+      buffer.write('\nРезервные данные сохранены в: $dir');
+    }
+    return buffer.toString();
+  }
 }
 
 class BackupManifest {
@@ -61,10 +90,20 @@ class BackupManifest {
     }
     final mediaRaw = json['mediaChecksums'];
     final media = <String, String>{};
-    if (mediaRaw is Map) {
-      for (final entry in mediaRaw.entries) {
-        media[entry.key.toString()] = entry.value.toString();
+    if (mediaRaw is! Map) {
+      throw BackupValidationException('В манифесте отсутствует список фотографий.');
+    }
+    for (final entry in mediaRaw.entries) {
+      if (entry.key is! String || entry.value is! String) {
+        throw BackupValidationException('Некорректная запись фотографии в манифесте.');
       }
+      final name = entry.key as String;
+      if (!RegExp(r'^media/[a-zA-Z0-9._-]+$').hasMatch(name) ||
+          name == 'media/.' || name == 'media/..' ||
+          !RegExp(r'^[a-f0-9]{64}$').hasMatch(entry.value as String)) {
+        throw BackupValidationException('Некорректная запись фотографии в манифесте.');
+      }
+      media[name] = entry.value as String;
     }
     return BackupManifest(
       formatVersion: (json['formatVersion'] as num?)?.toInt() ?? 0,
@@ -305,36 +344,69 @@ class BackupService {
     );
     await safetyDir.create(recursive: true);
 
-    Uint8List? prevDbBytes;
-    final prevMedia = <String, Uint8List>{};
+    final prevDbFile = File(p.join(safetyDir.path, 'prev.db'));
+    final prevMediaDir = Directory(p.join(safetyDir.path, 'prev_media'));
+    final incomingDbFile = File(p.join(safetyDir.path, 'incoming.db'));
+    final incomingMediaDir = Directory(p.join(safetyDir.path, 'incoming_media'));
+
+    var mutationStarted = false;
+    var keepSafetyDir = false;
+    Object? failure;
+    StackTrace? failureStack;
+    Object? rollbackFailure;
+    StackTrace? rollbackFailureStack;
 
     try {
-      prevDbBytes = await targetDb.exportDatabaseBytes();
-      await File(p.join(safetyDir.path, 'prev.db'))
-          .writeAsBytes(prevDbBytes, flush: true);
+      // Snapshot the live state to disk before touching anything. If any part
+      // of this phase fails, the live database and media are still untouched.
+      final prevDbBytes = await targetDb.exportDatabaseBytes();
+      await prevDbFile.writeAsBytes(prevDbBytes, flush: true);
 
+      await prevMediaDir.create(recursive: true);
       for (final name in await targetMedia.listMediaFilenames()) {
         final f = targetMedia.resolvePhotoFile(name);
-        if (f != null && await f.exists()) {
-          prevMedia[name] = await f.readAsBytes();
+        if (f == null || !await f.exists()) {
+          throw FileSystemException('Не удалось сохранить исходное фото', name);
         }
+        final staged = File(p.join(prevMediaDir.path, p.basename(name)));
+        await staged.writeAsBytes(await f.readAsBytes(), flush: true);
       }
 
+      // Stage the complete incoming state durably before mutating live data.
       final incomingDbBytes = await inspection.extractedDbFile.readAsBytes();
-      await targetDb.replaceDatabaseWithBytes(incomingDbBytes);
+      await incomingDbFile.writeAsBytes(incomingDbBytes, flush: true);
 
-      await targetMedia.clearAllMedia();
+      await incomingMediaDir.create(recursive: true);
+      final incomingMedia = <String, File>{};
       for (final rel in inspection.manifest.mediaChecksums.keys) {
         final relParts = rel.replaceAll('\\', '/').split('/');
-        final srcFile = File(p.joinAll([inspection.stagingDir.path, ...relParts]));
-        if (await srcFile.exists()) {
-          final bytes = await srcFile.readAsBytes();
-          final filename = p.basename(rel);
-          await targetMedia.savePhotoBytes(
-            bytes,
-            preferredName: filename,
+        final srcFile = File(
+          p.joinAll([inspection.stagingDir.path, ...relParts]),
+        );
+        if (!await srcFile.exists()) {
+          throw BackupValidationException(
+            'В копии отсутствует медиафайл $rel.',
           );
         }
+        final filename = p.basename(rel);
+        final staged = File(p.join(incomingMediaDir.path, filename));
+        await staged.writeAsBytes(await srcFile.readAsBytes(), flush: true);
+        incomingMedia[filename] = staged;
+      }
+
+      // Only from this point on can the live data change, so only now is a
+      // rollback required if something goes wrong.
+      mutationStarted = true;
+      await targetDb.replaceDatabaseWithBytes(
+        await incomingDbFile.readAsBytes(),
+      );
+
+      await targetMedia.clearAllMedia();
+      for (final entry in incomingMedia.entries) {
+        await targetMedia.savePhotoBytes(
+          await entry.value.readAsBytes(),
+          preferredName: entry.key,
+        );
       }
 
       final issues = await targetDb.checkIntegrity();
@@ -343,24 +415,79 @@ class BackupService {
           'После восстановления выявлена ошибка БД: ${issues.first}',
         );
       }
-    } catch (e) {
-      if (prevDbBytes != null) {
+
+      mutationStarted = false;
+    } catch (e, st) {
+      failure = e;
+      failureStack = st;
+      if (mutationStarted) {
         try {
-          await targetDb.replaceDatabaseWithBytes(prevDbBytes);
-          await targetMedia.clearAllMedia();
-          for (final entry in prevMedia.entries) {
-            await targetMedia.savePhotoBytes(
-              entry.value,
-              preferredName: entry.key,
-            );
-          }
-        } catch (_) {}
+          await _rollbackFromSafetyDir(
+            targetDb: targetDb,
+            targetMedia: targetMedia,
+            safetyDir: safetyDir,
+          );
+        } catch (e, st) {
+          rollbackFailure = e;
+          rollbackFailureStack = st;
+          // Keep the durable snapshot so the user can recover manually.
+          keepSafetyDir = true;
+        }
       }
-      rethrow;
     } finally {
-      if (await safetyDir.exists()) {
-        await safetyDir.delete(recursive: true);
+      if (!keepSafetyDir) {
+        try {
+          if (await safetyDir.exists()) {
+            await safetyDir.delete(recursive: true);
+          }
+        } catch (_) {
+          // Cleanup is best effort; the restore outcome takes precedence.
+        }
       }
+    }
+
+    if (failure == null) return;
+
+    if (rollbackFailure != null) {
+      throw BackupRestoreException(
+        'Восстановление не удалось, и автоматический откат также завершился '
+        'ошибкой. Исходные данные могут быть неполными.',
+        cause: failure,
+        causeStackTrace: failureStack!,
+        rollbackError: rollbackFailure,
+        rollbackStackTrace: rollbackFailureStack!,
+        recoveryDirectory: safetyDir.path,
+      );
+    }
+
+    Error.throwWithStackTrace(failure, failureStack!);
+  }
+
+  static Future<void> _rollbackFromSafetyDir({
+    required AppDatabase targetDb,
+    required MediaStore targetMedia,
+    required Directory safetyDir,
+  }) async {
+    final prevDbFile = File(p.join(safetyDir.path, 'prev.db'));
+    if (!await prevDbFile.exists()) {
+      throw StateError('Не найден снимок базы для отката восстановления.');
+    }
+    await targetDb.replaceDatabaseWithBytes(await prevDbFile.readAsBytes());
+
+    final prevMediaDir = Directory(p.join(safetyDir.path, 'prev_media'));
+    if (!await prevMediaDir.exists()) {
+      throw StateError('Не найдены исходные фото для отката восстановления.');
+    }
+
+    final entries = await prevMediaDir.list(followLinks: false).toList();
+    entries.sort((a, b) => a.path.compareTo(b.path));
+    await targetMedia.clearAllMedia();
+    for (final entity in entries) {
+      if (entity is! File) continue;
+      await targetMedia.savePhotoBytes(
+        await entity.readAsBytes(),
+        preferredName: p.basename(entity.path),
+      );
     }
   }
 }

@@ -13,6 +13,28 @@ void main() {
     );
   }
 
+  test('repeated nested recipe consumes every branch', () async {
+    final db = await openTestDb();
+    addTearDown(db.close);
+    await db.upsertInventoryItem(const InventoryItem(
+      id: 'flour', name: 'Мука', kind: InventoryKind.raw, unit: 'г', qtyOnHand: 0, avgCostCents: 0,
+    ));
+    await db.addStockLotReceipt(itemId: 'flour', qty: 1000, unit: 'г', totalCostCents: 1000);
+    await db.upsertRecipe(const Recipe(
+      id: 'sub', title: 'Крем', category: 'Рецепт', yieldGrams: 100, costCents: 0, recommendedPriceCents: 0,
+      ingredients: [RecipeIngredientLine(itemId: 'flour', name: 'Мука', qty: 100, unit: 'г', priceCents: 0, priceUnit: 'г')],
+    ));
+    await db.upsertRecipe(const Recipe(
+      id: 'main', title: 'Торт', category: 'Рецепт', yieldGrams: 200, costCents: 0, recommendedPriceCents: 0,
+      ingredients: [
+        RecipeIngredientLine(subRecipeId: 'sub', name: 'Крем', qty: 100, unit: 'г', priceCents: 0, priceUnit: 'г'),
+        RecipeIngredientLine(subRecipeId: 'sub', name: 'Крем', qty: 100, unit: 'г', priceCents: 0, priceUnit: 'г'),
+      ],
+    ));
+    await db.completeProductionRun(recipeId: 'main', plannedGrams: 200, actualGrams: 200);
+    expect((await db.getInventoryItems()).firstWhere((e) => e.id == 'flour').qtyOnHand, 800);
+  });
+
   test('clean vs demo seed & reset preserves integrity', () async {
     final db = await openTestDb();
     addTearDown(db.close);
@@ -87,11 +109,7 @@ void main() {
     await db.upsertRecipe(recipe);
 
     await db.upsertClient(
-      const Client(
-        id: 'cli_1',
-        name: 'Ольга',
-        depositCents: 50000,
-      ),
+      const Client(id: 'cli_1', name: 'Ольга', depositCents: 50000),
     );
 
     await db.upsertOrder(
@@ -140,6 +158,14 @@ void main() {
     );
     await db.deductOrderStockFefo('ord_1', todayIso: '2026-05-01');
     expect((await db.getOrders()).first.stockDeducted, isTrue);
+    await expectLater(
+      () => db.upsertOrder(fetchedOrd),
+      throwsA(isA<StateError>()),
+    );
+    await expectLater(
+      () => db.deleteOrder('ord_1'),
+      throwsA(isA<StateError>()),
+    );
 
     // Double deduction blocked
     await expectLater(
@@ -238,15 +264,36 @@ void main() {
       actualGrams: 950,
       todayIso: '2026-05-01',
     );
-    final flourAfter = (await db.getInventoryItems())
-        .firstWhere((e) => e.id == flour.id);
+    final flourAfter = (await db.getInventoryItems()).firstWhere(
+      (e) => e.id == flour.id,
+    );
     expect(flourAfter.qtyOnHand, closeTo(1.5, 1e-6));
 
-    // Reversal succeeds while output lot is untouched
+    final second = await db.completeProductionRun(
+      recipeId: 'rec_bread',
+      plannedGrams: 1000,
+      actualGrams: 950,
+      todayIso: '2026-05-01',
+    );
+    expect(
+      (await db.getInventoryItems())
+          .firstWhere((e) => e.id == flour.id)
+          .qtyOnHand,
+      closeTo(1, 1e-6),
+    );
+
+    // Reversing one run must never restore the other run's ingredients.
     await db.reverseProductionRun(run.id);
-    final flourRestored = (await db.getInventoryItems())
-        .firstWhere((e) => e.id == flour.id);
-    expect(flourRestored.qtyOnHand, closeTo(2.0, 1e-6));
-    expect((await db.getProductionRuns()).first.status, ProductionStatus.reversed);
+    final flourRestored = (await db.getInventoryItems()).firstWhere(
+      (e) => e.id == flour.id,
+    );
+    expect(flourRestored.qtyOnHand, closeTo(1.5, 1e-6));
+    await db.reverseProductionRun(second.id);
+    expect(
+      (await db.getInventoryItems())
+          .firstWhere((e) => e.id == flour.id)
+          .qtyOnHand,
+      closeTo(2, 1e-6),
+    );
   });
 }

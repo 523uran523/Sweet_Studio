@@ -264,7 +264,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 ],
               ),
               const SizedBox(height: 10),
-              Row(
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
                   Text(
                     _formatDuration(store.totalTimerSeconds),
@@ -273,7 +276,6 @@ class _DashboardScreenState extends State<DashboardScreen> {
                           color: store.timerRunning ? p.primary : null,
                         ),
                   ),
-                  const Spacer(),
                   if (!store.timerRunning)
                     FilledButton.icon(
                       onPressed: () => store.startTimer(),

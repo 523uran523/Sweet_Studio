@@ -9,6 +9,16 @@ import '../core/orders_core.dart';
 import '../core/units.dart';
 import 'models.dart';
 
+typedef FefoAllocation = ({StockLot lot, double qty, int costCents});
+typedef FefoPreview = ({
+  InventoryItem item,
+  double requiredQty,
+  double availableQty,
+  int expiredCount,
+  List<FefoAllocation> allocations,
+  int costCents,
+});
+
 class AppDatabase {
   AppDatabase._({
     required this.dbPath,
@@ -683,7 +693,13 @@ class AppDatabase {
   }
 
   Future<void> upsertOrder(Order order) async {
-    await _db.insert(
+    await _db.transaction((txn) async {
+      final existing = await txn.query('orders', where: 'id = ?', whereArgs: [order.id]);
+      final payments = await txn.query('money_transactions', columns: ['id'], where: 'order_id = ?', whereArgs: [order.id], limit: 1);
+      if (existing.isNotEmpty && (existing.first['stock_deducted'] == 1 || payments.isNotEmpty)) {
+        throw StateError('Заказ со списанием или оплатой нельзя редактировать.');
+      }
+      await txn.insert(
       'orders',
       {
         'id': order.id,
@@ -713,7 +729,8 @@ class AppDatabase {
             : DateTime.now().toIso8601String(),
       },
       conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+      );
+    });
   }
 
   Future<void> updateOrderStatus(String orderId, OrderStatus status) async {
@@ -726,7 +743,14 @@ class AppDatabase {
   }
 
   Future<void> deleteOrder(String orderId) async {
-    await _db.delete('orders', where: 'id = ?', whereArgs: [orderId]);
+    await _db.transaction((txn) async {
+      final rows = await txn.query('orders', where: 'id = ?', whereArgs: [orderId]);
+      final payments = await txn.query('money_transactions', columns: ['id'], where: 'order_id = ?', whereArgs: [orderId], limit: 1);
+      if (rows.isNotEmpty && (rows.first['stock_deducted'] == 1 || payments.isNotEmpty)) {
+        throw StateError('Заказ со списанием или оплатой нельзя удалить.');
+      }
+      await txn.delete('orders', where: 'id = ?', whereArgs: [orderId]);
+    });
   }
 
   Future<void> upsertWorkItem(WorkItem item) async {
@@ -1274,16 +1298,13 @@ class AppDatabase {
     });
   }
 
-  Future<int> _consumeItemFefoInTxn(
+  Future<FefoPreview> _planFefoInTxn(
     Transaction txn, {
     required String itemId,
     required double qty,
     required String unit,
-    required MovementKind movementKind,
-    required String reason,
     required String todayIso,
   }) async {
-    if (qty <= 0) return 0;
     final itemRows = await txn.query(
       'inventory_items',
       where: 'id = ?',
@@ -1329,6 +1350,38 @@ class AppDatabase {
       availableValid += lot.remainingQty;
     }
 
+    var remaining = needQty;
+    var costCents = 0;
+    final allocations = <FefoAllocation>[];
+    for (final lot in validLots) {
+      if (remaining <= 1e-6) break;
+      final take = remaining < lot.remainingQty ? remaining : lot.remainingQty;
+      final cost = (take * lot.unitCostCents).round();
+      costCents += cost;
+      allocations.add((lot: lot, qty: take, costCents: cost));
+      remaining -= take;
+    }
+    return (item: item, requiredQty: needQty, availableQty: availableValid,
+      expiredCount: expiredCount, allocations: allocations, costCents: costCents);
+  }
+
+  Future<int> _consumeItemFefoInTxn(
+    Transaction txn, {
+    required String itemId,
+    required double qty,
+    required String unit,
+    required MovementKind movementKind,
+    required String reason,
+    required String todayIso,
+  }) async {
+    if (qty <= 0) return 0;
+    final plan = await _planFefoInTxn(txn,
+      itemId: itemId, qty: qty, unit: unit, todayIso: todayIso);
+    final item = plan.item;
+    final needQty = plan.requiredQty;
+    final availableValid = plan.availableQty;
+    final expiredCount = plan.expiredCount;
+
     if (availableValid + 1e-6 < needQty) {
       final expHint = expiredCount > 0
           ? ' (просроченные партии исключены по FEFO: $expiredCount шт.)'
@@ -1338,17 +1391,13 @@ class AppDatabase {
       );
     }
 
-    var toConsume = needQty;
-    var consumedCostCents = 0;
     final nowIso = DateTime.now().toIso8601String();
-
-    for (final lot in validLots) {
-      if (toConsume <= 1e-6) break;
-      final take = toConsume < lot.remainingQty ? toConsume : lot.remainingQty;
-      final nextRem =
-          (lot.remainingQty - take) <= 1e-6 ? 0.0 : lot.remainingQty - take;
-      final costShare = (take * lot.unitCostCents).round();
-      consumedCostCents += costShare;
+    for (final allocation in plan.allocations) {
+      final lot = allocation.lot;
+      final take = allocation.qty;
+      final costShare = allocation.costCents;
+      final nextRem = (lot.remainingQty - take) <= 1e-6
+          ? 0.0 : lot.remainingQty - take;
 
       await txn.update(
         'stock_lots',
@@ -1374,7 +1423,6 @@ class AppDatabase {
         'occurred_at': nowIso,
       });
 
-      toConsume -= take;
     }
 
     final nextOnHand =
@@ -1386,7 +1434,7 @@ class AppDatabase {
       whereArgs: [item.id],
     );
 
-    return consumedCostCents;
+    return plan.costCents;
   }
 
   Future<void> _collectRecipeNeeds(
@@ -1396,7 +1444,10 @@ class AppDatabase {
     required Map<String, ({double qty, String unit})> outNeeds,
     required Set<String> visitedRecipes,
   }) async {
-    if (!visitedRecipes.add(recipe.id)) return;
+    if (!visitedRecipes.add(recipe.id)) {
+      throw StateError('Обнаружен цикл вложенных рецептов: ${recipe.title}.');
+    }
+    try {
     for (final line in recipe.ingredients) {
       final lineQty = effectiveQuantity(line.qty * scale, line.lossPercent) ??
           (line.qty * scale);
@@ -1409,12 +1460,14 @@ class AppDatabase {
         } else if (prev.unit == line.unit) {
           outNeeds[line.itemId!] = (qty: prev.qty + lineQty, unit: prev.unit);
         } else {
-          // Convert to previous unit if possible; otherwise check DB item unit
-          final conv = convertQty(lineQty, line.unit, prev.unit);
+          final rows = await txn.query('inventory_items', where: 'id = ?', whereArgs: [line.itemId]);
+          if (rows.isEmpty) throw StateError('Ингредиент ${line.name} не найден на складе.');
+          final item = _inventoryFromRow(rows.first);
+          final conv = convertQtyWithDensity(lineQty, line.unit, prev.unit, densityGPerMl: item.density);
           if (conv != null) {
             outNeeds[line.itemId!] = (qty: prev.qty + conv, unit: prev.unit);
           } else {
-            outNeeds[line.itemId!] = (qty: prev.qty + lineQty, unit: prev.unit);
+            throw StateError('Несовместимые единицы ингредиента ${line.name}; проверьте единицы и плотность.');
           }
         }
       } else if (line.subRecipeId != null && line.subRecipeId!.isNotEmpty) {
@@ -1423,7 +1476,7 @@ class AppDatabase {
           where: 'id = ?',
           whereArgs: [line.subRecipeId],
         );
-        if (subRows.isEmpty) continue;
+        if (subRows.isEmpty) throw StateError('Вложенный рецепт ${line.name} не найден.');
         final sub = _recipeFromRow(subRows.first);
         // Check if semi inventory exists by exact name & has stock
         final invRows = await txn.query('inventory_items');
@@ -1438,7 +1491,10 @@ class AppDatabase {
             break;
           }
         }
-        final needGrams = convertQty(lineQty, line.unit, 'г') ?? lineQty;
+        final needGrams = convertQty(lineQty, line.unit, 'г');
+        if (needGrams == null || sub.yieldGrams <= 0) {
+          throw StateError('Проверьте единицы и выход вложенного рецепта ${sub.title}.');
+        }
         if (semiInv != null && semiInv.qtyOnHand > 0) {
           final reqInSemiUnit =
               convertQtyWithDensity(needGrams, 'г', semiInv.unit, densityGPerMl: semiInv.density);
@@ -1450,7 +1506,7 @@ class AppDatabase {
             continue;
           }
         }
-        final subScale = sub.yieldGrams > 0 ? needGrams / sub.yieldGrams : 1.0;
+        final subScale = needGrams / sub.yieldGrams;
         await _collectRecipeNeeds(
           txn,
           recipe: sub,
@@ -1458,7 +1514,12 @@ class AppDatabase {
           outNeeds: outNeeds,
           visitedRecipes: visitedRecipes,
         );
+      } else {
+        throw StateError('Ингредиент ${line.name} не привязан к складу или вложенному рецепту.');
       }
+    }
+    } finally {
+      visitedRecipes.remove(recipe.id);
     }
   }
 
@@ -1580,6 +1641,35 @@ class AppDatabase {
     });
   }
 
+  Future<List<FefoPreview>> previewProductionRun({
+    required String recipeId,
+    required double plannedGrams,
+    String? todayIso,
+  }) async {
+    if (!plannedGrams.isFinite || plannedGrams <= 0) {
+      throw StateError('План должен быть больше нуля.');
+    }
+    return _db.transaction((txn) async {
+      final rows = await txn.query('recipes', where: 'id = ?', whereArgs: [recipeId]);
+      if (rows.isEmpty) throw StateError('Рецепт не найден.');
+      final recipe = _recipeFromRow(rows.first);
+      final needs = <String, ({double qty, String unit})>{};
+      await _collectRecipeNeeds(txn, recipe: recipe,
+        scale: recipe.yieldGrams > 0 ? plannedGrams / recipe.yieldGrams : 1.0,
+        outNeeds: needs, visitedRecipes: <String>{});
+      if (needs.isEmpty) {
+        throw StateError('В рецепте нет ингредиентов, привязанных к кладовой.');
+      }
+      final result = <FefoPreview>[];
+      for (final entry in needs.entries) {
+        result.add(await _planFefoInTxn(txn, itemId: entry.key,
+          qty: entry.value.qty, unit: entry.value.unit,
+          todayIso: todayIso ?? todayIsoDate()));
+      }
+      return result;
+    });
+  }
+
   Future<ProductionRun> completeProductionRun({
     required String recipeId,
     required double plannedGrams,
@@ -1616,6 +1706,7 @@ class AppDatabase {
         );
       }
 
+      final runId = newId('prod');
       var totalMaterialsCost = 0;
       for (final entry in needs.entries) {
         totalMaterialsCost += await _consumeItemFefoInTxn(
@@ -1624,7 +1715,7 @@ class AppDatabase {
           qty: entry.value.qty,
           unit: entry.value.unit,
           movementKind: MovementKind.productionOut,
-          reason: 'Выпуск "${recipe.title}" (${plannedGrams.round()} г)',
+          reason: 'Выпуск $runId',
           todayIso: today,
         );
       }
@@ -1687,7 +1778,6 @@ class AppDatabase {
           : lotUnitCost;
 
       final lotId = newId('lot');
-      final runId = newId('prod');
       final lotCode =
           'PRD-${today.replaceAll('-', '')}-${runId.substring(runId.length - 4).toUpperCase()}';
 
@@ -1769,6 +1859,15 @@ class AppDatabase {
         throw StateError('Этот выпуск уже сторнирован.');
       }
 
+      final consumedMovements = await txn.query(
+        'stock_movements',
+        where: 'kind = ? AND reason = ?',
+        whereArgs: [MovementKind.productionOut.name, 'Выпуск ${run.id}'],
+      );
+      if (consumedMovements.isEmpty) {
+        throw StateError('Для выпуска нет точной связи со списаниями. Автоматическое сторно недоступно; проверьте остатки вручную.');
+      }
+
       if (run.outputLotId != null) {
         final lotRows = await txn.query(
           'stock_lots',
@@ -1826,18 +1925,9 @@ class AppDatabase {
         }
       }
 
-      // Restore consumed raw lots using recorded production_out movements matching recipe & timestamp window
+      // Restore only movements belonging to this run.
       if (run.recipeId != null) {
-        final mvs = await txn.query(
-          'stock_movements',
-          where: "kind = ? AND reason LIKE ? AND occurred_at >= ?",
-          whereArgs: [
-            MovementKind.productionOut.name,
-            'Выпуск "${run.recipeTitle}"%',
-            run.createdAt.substring(0, run.createdAt.length >= 16 ? 16 : run.createdAt.length),
-          ],
-        );
-        for (final row in mvs) {
+        for (final row in consumedMovements) {
           final mv = _movementFromRow(row);
           if (mv.lotId != null) {
             final lRows = await txn.query(

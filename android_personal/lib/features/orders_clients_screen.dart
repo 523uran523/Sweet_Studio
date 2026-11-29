@@ -463,8 +463,10 @@ class _OrdersClientsScreenState extends State<OrdersClientsScreen> {
                         ),
                       ),
                       IconButton(
-                        tooltip: 'Редактировать',
-                        onPressed: () {
+                        tooltip: order.stockDeducted || store.moneyTransactions.any((tx) => tx.orderId == order.id)
+                            ? 'Редактирование недоступно после списания или оплаты'
+                            : 'Редактировать',
+                        onPressed: order.stockDeducted || store.moneyTransactions.any((tx) => tx.orderId == order.id) ? null : () {
                           Navigator.pop(ctx);
                           _openOrderEditor(context, existing: order);
                         },

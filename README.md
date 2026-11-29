@@ -38,6 +38,7 @@
 │   ├── pages/               # Экраны разделов (Dashboard, WorkHub, Orders/Leads, POS, Recipes/Calc, Inventory/Prod, CRM, Money/Team/Settings, Analytics, Academy)
 │   ├── types/domain.ts      # Доменные модели и типы
 │   └── utils/pdfExporter.ts # Генератор PDF Счёта-сметы, Акта и Расчётного листка (Payslip)
+├── android_personal/        # Кодовая база автономного Android-приложения (Flutter + SQLite; требует локального прогона analyze/test/build APK)
 ├── docs/                    # Документация, ТЗ, прогресс и планы доработок
 ├── masters_import/          # Исходные референсы и проверочные материалы (таблица «Цена торта»)
 ├── firestore.rules          # Правила безопасности Firestore
@@ -49,7 +50,7 @@
 
 ## Запуск и развёртывание
 
-### Локальная разработка
+### Локальная разработка (Web Cloud)
 
 ```bash
 npm install
@@ -73,10 +74,12 @@ npm run dev     # Dev-сервер на http://localhost:3000
 
 | Документ | Назначение |
 |---|---|
+| [`android_personal/README.md`](./android_personal/README.md) | Описание Android Personal (Flutter/SQLite), чеклист непроверенных частей и команды сборки |
 | [`docs/PROGRESS.md`](./docs/PROGRESS.md) | Актуальный статус всех модулей, архитектуры и выполненных этапов |
 | [`docs/Remaining_Tasks.md`](./docs/Remaining_Tasks.md) | План доработок этапа **F** от простого к сложному (`F1 → F8`) и чеклист настройки Firebase |
 | [`docs/ОБЩИЙ_ПЛАН_ДОРАБОТОК.md`](./docs/ОБЩИЙ_ПЛАН_ДОРАБОТОК.md) | Аудит бизнес-логики, сверка формул XLSX «Цена торта» и история этапов A–E |
 | [`docs/Sweet_Studio_README.md`](./docs/Sweet_Studio_README.md) | Путеводитель по архивным спецификациям и брендингу в папке `docs/` |
 | [`docs/Sweet_Studio_TZ.md`](./docs/Sweet_Studio_TZ.md) | Полное исходное ТЗ (этапы 00–16, тесты приёмки T01–T20) |
 | [`docs/Sweet_Studio_Personal_Addendum.md`](./docs/Sweet_Studio_Personal_Addendum.md) | Дополнение к ТЗ по автономной редакции Personal (SQLite, EXE/APK) |
+| [`docs/Sweet_Studio_Android_TZ.md`](./docs/Sweet_Studio_Android_TZ.md) | Отдельное ТЗ Android Personal (один пользователь, 100% офлайн) |
 | [`docs/Sweet_Studio_reference.html`](./docs/Sweet_Studio_reference.html) | Визуальный референс интерфейса Soft Atelier |

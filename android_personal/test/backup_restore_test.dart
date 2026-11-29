@@ -20,6 +20,22 @@ void main() {
     expect(BackupManifest.fromJson({'mediaChecksums': <String, String>{}}).mediaChecksums, isEmpty);
   });
 
+  test('backup rejects missing listed photo and keeps separate exports', () async {
+    final ws = await _BackupTestWorkspace.create();
+    addTearDown(ws.dispose);
+    await expectLater(
+      () => BackupService.createBackupZip(
+        db: ws.db, mediaStore: _MissingListedMediaStore(ws.media.rootDir), outputDir: ws.exportDir,
+      ),
+      throwsA(isA<BackupValidationException>()),
+    );
+    final first = await BackupService.createBackupZip(db: ws.db, mediaStore: ws.media, outputDir: ws.exportDir);
+    final second = await BackupService.createBackupZip(db: ws.db, mediaStore: ws.media, outputDir: ws.exportDir);
+    expect(first.path, isNot(second.path));
+    expect(await first.exists(), isTrue);
+    expect(await second.exists(), isTrue);
+  });
+
   test('ZIP backup export, SHA-256 tamper rejection, and full restore with media', () async {
     final sandbox = await Directory.systemTemp.createTemp('ss_backup_test_');
     addTearDown(() async {
@@ -362,6 +378,13 @@ class _BackupTestWorkspace {
       await sandbox.delete(recursive: true);
     }
   }
+}
+
+class _MissingListedMediaStore extends MediaStore {
+  _MissingListedMediaStore(super.rootDir);
+
+  @override
+  Future<List<String>> listMediaFilenames() async => ['missing.jpg'];
 }
 
 class _ThrowingListMediaStore extends MediaStore {

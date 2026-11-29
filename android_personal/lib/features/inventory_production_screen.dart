@@ -991,14 +991,17 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
               Row(
                 children: [
                   Expanded(
-                    child: SegmentedButton<int>(
-                      segments: const [
-                        ButtonSegment(value: 0, label: Text('Кладовая')),
-                        ButtonSegment(value: 1, label: Text('Закупки')),
-                        ButtonSegment(value: 2, label: Text('Выпуск')),
-                      ],
-                      selected: {_tab},
-                      onSelectionChanged: (s) => setState(() => _tab = s.first),
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: SegmentedButton<int>(
+                        segments: const [
+                          ButtonSegment(value: 0, label: Text('Кладовая')),
+                          ButtonSegment(value: 1, label: Text('Закупки')),
+                          ButtonSegment(value: 2, label: Text('Выпуск')),
+                        ],
+                        selected: {_tab},
+                        onSelectionChanged: (s) => setState(() => _tab = s.first),
+                      ),
                     ),
                   ),
                   const SizedBox(width: 8),

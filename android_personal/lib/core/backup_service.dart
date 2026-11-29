@@ -169,7 +169,9 @@ class BackupService {
 
     for (final filename in mediaFiles) {
       final f = mediaStore.resolvePhotoFile(filename);
-      if (f == null || !await f.exists()) continue;
+      if (f == null || !await f.exists()) {
+        throw BackupValidationException('Не удалось прочитать фотографию $filename; копия не создана.');
+      }
       final bytes = await f.readAsBytes();
       final rel = 'media/$filename';
       mediaChecksums[rel] = sha256Hex(bytes);
@@ -198,7 +200,7 @@ class BackupService {
     final zipBytes = ZipEncoder().encode(archive);
     final stamp = todayIsoDate();
     final outFile = File(
-      p.join(outputDir.path, 'sweet_studio_backup_$stamp.zip'),
+      p.join(outputDir.path, 'sweet_studio_backup_${stamp}_${DateTime.now().microsecondsSinceEpoch}.zip'),
     );
     await outFile.writeAsBytes(zipBytes, flush: true);
     await db.updateLastBackupAt(nowIso);

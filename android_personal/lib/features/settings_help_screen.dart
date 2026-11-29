@@ -58,9 +58,9 @@ class _SettingsHelpScreenState extends State<SettingsHelpScreen> {
       await showDialog<void>(
         context: context,
         builder: (ctx) => AlertDialog(
-          title: const Text('Резервная копия создана'),
+          title: const Text('Резервная копия подготовлена'),
           content: Text(
-            'Архив ($sizeKb КБ) содержит базу SQLite, фото и SHA-256 контрольные суммы:\n${zipFile.path}',
+            'Архив ($sizeKb КБ) содержит базу и фотографии. Сейчас он находится во временной папке и может быть удалён системой. Нажмите «Сохранить / Отправить» и выберите место вне телефона.',
           ),
           actions: [
             TextButton(
@@ -249,7 +249,7 @@ class _SettingsHelpScreenState extends State<SettingsHelpScreen> {
               const SizedBox(height: 4),
               Text(
                 'Хранится только на устройстве. Фотографии рецептов: ${(_mediaBytes / 1024).toStringAsFixed(0)} КБ.\n'
-                'Последняя копия: ${prof.lastBackupAt != null ? prof.lastBackupAt!.substring(0, 10) : 'ещё не создавалась'}',
+                'Последняя подготовка архива: ${prof.lastBackupAt != null ? prof.lastBackupAt!.substring(0, 10) : 'ещё не выполнялась'}. Проверьте, что архив сохранён вне устройства.',
                 style: TextStyle(fontSize: 12, color: p.textMuted),
               ),
               const SizedBox(height: 10),

@@ -523,14 +523,22 @@ class _OrdersClientsScreenState extends State<OrdersClientsScreen> {
                             ),
                           ),
                         const Divider(),
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        Wrap(
+                          spacing: 16,
+                          runSpacing: 6,
                           children: [
-                            const Text('Итого / Оплачено / Долг:'),
-                            Text(
-                              '${formatMoneyCents(order.priceCents, currencySymbol: curr)} / ${formatMoneyCents(order.paidCents, currencySymbol: curr)} / ${formatMoneyCents(order.balanceDueCents, currencySymbol: curr)}',
-                              style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
-                            ),
+                            for (final value in [
+                              ('Итого', order.priceCents),
+                              ('Оплачено', order.paidCents),
+                              ('Долг', order.balanceDueCents),
+                            ])
+                              Text.rich(TextSpan(children: [
+                                TextSpan(text: '${value.$1}: '),
+                                TextSpan(
+                                  text: formatMoneyCents(value.$2, currencySymbol: curr),
+                                  style: const TextStyle(fontWeight: FontWeight.w700),
+                                ),
+                              ])),
                           ],
                         ),
                       ],
@@ -589,6 +597,18 @@ class _OrdersClientsScreenState extends State<OrdersClientsScreen> {
                         onPressed: order.stockDeducted
                             ? null
                             : () async {
+                                final confirmed = await showDialog<bool>(
+                                  context: ctx,
+                                  builder: (dialogContext) => AlertDialog(
+                                    title: const Text('Списать ингредиенты?'),
+                                    content: const Text('Списание использует текущий состав рецептов. Если рецепт изменился после создания заказа, расход может отличаться от первоначального. Проверьте рецепты и остатки перед продолжением.'),
+                                    actions: [
+                                      TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('Отмена')),
+                                      FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('Списать')),
+                                    ],
+                                  ),
+                                );
+                                if (confirmed != true || !ctx.mounted) return;
                                 try {
                                   await store.deductOrderStockFefo(order.id);
                                   if (ctx.mounted) {
@@ -674,7 +694,7 @@ class _OrdersClientsScreenState extends State<OrdersClientsScreen> {
           title: Text(kind == PdfDocKind.invoice
               ? 'Счёт-смета сформирована'
               : 'Акт сформирован'),
-          content: Text('Файл сохранён локально:\n${file.path}'),
+          content: const Text('Документ создан во временной папке. Чтобы сохранить его надолго, выберите «Поделиться» и сохраните файл в нужное место.'),
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(ctx),

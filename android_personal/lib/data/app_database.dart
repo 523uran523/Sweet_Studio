@@ -6,6 +6,7 @@ import 'package:sqflite/sqflite.dart';
 import '../core/calculator_core.dart';
 import '../core/money_format.dart';
 import '../core/orders_core.dart';
+import '../core/pack_variant_core.dart';
 import '../core/units.dart';
 import 'models.dart';
 
@@ -28,7 +29,7 @@ class AppDatabase {
     // ignore: prefer_initializing_formals
   }) : _db = db;
 
-  static const int schemaVersion = 1;
+  static const int schemaVersion = 3;
   static const String defaultDbFileName = 'sweet_studio.db';
 
   final String dbPath;
@@ -57,17 +58,17 @@ class AppDatabase {
           await db.execute('PRAGMA foreign_keys = ON');
         },
         onCreate: (db, version) async {
-          await _createSchemaV1(db);
+          await _createSchema(db);
         },
         onUpgrade: (db, oldVersion, newVersion) async {
-          // Reserved for incremental schema migrations in future versions.
+          await _migrateSchema(db, oldVersion, newVersion);
         },
       ),
     );
     return AppDatabase._(dbPath: path, factory: f, db: db);
   }
 
-  static Future<void> _createSchemaV1(Database db) async {
+  static Future<void> _createSchema(Database db) async {
     await db.execute('''
       CREATE TABLE studio_profile (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -122,10 +123,14 @@ class AppDatabase {
         labor_hours REAL NOT NULL DEFAULT 1.5,
         labor_rate_cents INTEGER NOT NULL DEFAULT 55000,
         packaging_cents INTEGER NOT NULL DEFAULT 0,
+        packaging_item_id TEXT,
+        packaging_qty REAL,
+        packaging_unit TEXT,
         overhead_percent REAL NOT NULL DEFAULT 10,
         margin_percent REAL NOT NULL DEFAULT 45,
         cost_cents INTEGER NOT NULL DEFAULT 0,
         recommended_price_cents INTEGER NOT NULL DEFAULT 0,
+        calculator_json TEXT,
         shelf_life_hours INTEGER NOT NULL DEFAULT 72,
         storage_condition TEXT,
         favorite INTEGER NOT NULL DEFAULT 0,
@@ -215,6 +220,11 @@ class AppDatabase {
         actual_grams REAL NOT NULL DEFAULT 0,
         total_cost_cents INTEGER NOT NULL DEFAULT 0,
         output_lot_id TEXT,
+        output_item_id TEXT,
+        output_qty REAL NOT NULL DEFAULT 0,
+        output_unit TEXT,
+        packaging_json TEXT NOT NULL DEFAULT '[]',
+        recipe_snapshot_json TEXT,
         status TEXT NOT NULL DEFAULT 'completed',
         created_at TEXT NOT NULL
       )
@@ -251,6 +261,7 @@ class AppDatabase {
         discount_cents INTEGER NOT NULL DEFAULT 0,
         status TEXT NOT NULL DEFAULT 'confirmed',
         due_date TEXT,
+        delivered_at TEXT,
         delivery_address TEXT,
         wishes TEXT,
         allergens TEXT,
@@ -308,6 +319,135 @@ class AppDatabase {
         note TEXT
       )
     ''');
+
+    await db.execute('''
+      CREATE TABLE order_stock_movements (
+        id TEXT PRIMARY KEY,
+        order_id TEXT NOT NULL,
+        movement_id TEXT NOT NULL,
+        direction TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        reversed_at TEXT
+      )
+    ''');
+    await db.execute('''
+      CREATE INDEX idx_order_stock_movements_order
+      ON order_stock_movements(order_id, reversed_at)
+    ''');
+
+    await db.execute('''
+      CREATE TABLE production_run_movements (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        movement_id TEXT NOT NULL,
+        direction TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        reversed_at TEXT
+      )
+    ''');
+    await db.execute('''
+      CREATE INDEX idx_production_run_movements_run
+      ON production_run_movements(run_id, reversed_at)
+    ''');
+  }
+
+  /// Incremental schema migrations. Invoked both by [openAtPath] and by
+  /// [_reopen], so a v1 database restored from an old ZIP is migrated as soon
+  /// as the live connection is reopened.
+  static Future<void> _migrateSchema(
+    Database db,
+    int oldVersion,
+    int newVersion,
+  ) async {
+    if (oldVersion >= newVersion) return;
+
+    if (oldVersion < 2) {
+      final columns = await db.rawQuery('PRAGMA table_info(orders)');
+      final hasDeliveredAt =
+          columns.any((row) => row['name']?.toString() == 'delivered_at');
+      if (!hasDeliveredAt) {
+        // Nullable and intentionally not backfilled: the real delivery moment
+        // of an existing order is unknown, so legacy rows keep NULL.
+        await db.execute('ALTER TABLE orders ADD COLUMN delivered_at TEXT');
+      }
+    }
+
+    if (oldVersion < 3) {
+      Future<Set<String>> columnsOf(String table) async {
+        final rows = await db.rawQuery('PRAGMA table_info($table)');
+        return rows.map((row) => row['name']?.toString() ?? '').toSet();
+      }
+
+      final recipeColumns = await columnsOf('recipes');
+      if (!recipeColumns.contains('packaging_item_id')) {
+        await db.execute('ALTER TABLE recipes ADD COLUMN packaging_item_id TEXT');
+      }
+      if (!recipeColumns.contains('packaging_qty')) {
+        await db.execute('ALTER TABLE recipes ADD COLUMN packaging_qty REAL');
+      }
+      if (!recipeColumns.contains('packaging_unit')) {
+        await db.execute('ALTER TABLE recipes ADD COLUMN packaging_unit TEXT');
+      }
+      if (!recipeColumns.contains('calculator_json')) {
+        await db.execute('ALTER TABLE recipes ADD COLUMN calculator_json TEXT');
+      }
+
+      final runColumns = await columnsOf('production_runs');
+      if (!runColumns.contains('output_item_id')) {
+        await db.execute(
+          'ALTER TABLE production_runs ADD COLUMN output_item_id TEXT',
+        );
+      }
+      if (!runColumns.contains('output_qty')) {
+        await db.execute(
+          'ALTER TABLE production_runs ADD COLUMN output_qty REAL NOT NULL DEFAULT 0',
+        );
+      }
+      if (!runColumns.contains('output_unit')) {
+        await db.execute(
+          'ALTER TABLE production_runs ADD COLUMN output_unit TEXT',
+        );
+      }
+      if (!runColumns.contains('packaging_json')) {
+        await db.execute(
+          "ALTER TABLE production_runs ADD COLUMN packaging_json TEXT NOT NULL DEFAULT '[]'",
+        );
+      }
+      if (!runColumns.contains('recipe_snapshot_json')) {
+        await db.execute(
+          'ALTER TABLE production_runs ADD COLUMN recipe_snapshot_json TEXT',
+        );
+      }
+
+      await db.execute('''
+        CREATE TABLE IF NOT EXISTS order_stock_movements (
+          id TEXT PRIMARY KEY,
+          order_id TEXT NOT NULL,
+          movement_id TEXT NOT NULL,
+          direction TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          reversed_at TEXT
+        )
+      ''');
+      await db.execute('''
+        CREATE INDEX IF NOT EXISTS idx_order_stock_movements_order
+        ON order_stock_movements(order_id, reversed_at)
+      ''');
+      await db.execute('''
+        CREATE TABLE IF NOT EXISTS production_run_movements (
+          id TEXT PRIMARY KEY,
+          run_id TEXT NOT NULL,
+          movement_id TEXT NOT NULL,
+          direction TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          reversed_at TEXT
+        )
+      ''');
+      await db.execute('''
+        CREATE INDEX IF NOT EXISTS idx_production_run_movements_run
+        ON production_run_movements(run_id, reversed_at)
+      ''');
+    }
   }
 
   Future<void> close() async {
@@ -318,6 +458,9 @@ class AppDatabase {
 
   Future<void> _reopen() async {
     if (_db.isOpen) return;
+    if (dbPath != inMemoryDatabasePath && !await File(dbPath).exists()) {
+      throw StateError('Файл базы данных отсутствует; повторное открытие отменено.');
+    }
     _db = await factory.openDatabase(
       dbPath,
       options: OpenDatabaseOptions(
@@ -325,17 +468,27 @@ class AppDatabase {
         onConfigure: (db) async {
           await db.execute('PRAGMA foreign_keys = ON');
         },
+        onCreate: (db, version) async {
+          throw StateError('При повторном открытии обнаружена пустая база данных.');
+        },
+        onUpgrade: (db, oldVersion, newVersion) async {
+          await _migrateSchema(db, oldVersion, newVersion);
+        },
       ),
     );
   }
 
-  Future<Uint8List> exportDatabaseBytes() async {
+  Future<Uint8List> exportDatabaseBytes({int? maxBytes}) async {
     if (dbPath == inMemoryDatabasePath) {
       throw StateError('Нельзя экспортировать базу из памяти в файл.');
     }
     await close();
     try {
-      return await File(dbPath).readAsBytes();
+      final file = File(dbPath);
+      if (maxBytes != null && await file.length() > maxBytes) {
+        throw StateError('База слишком велика для резервной копии.');
+      }
+      return await file.readAsBytes();
     } finally {
       await _reopen();
     }
@@ -364,6 +517,7 @@ class AppDatabase {
   static Future<List<String>> validateExternalDatabaseFile(
     String path, {
     DatabaseFactory? dbFactory,
+    int? expectedSchemaVersion,
   }) async {
     final f = dbFactory ?? databaseFactory;
     Database? extDb;
@@ -380,6 +534,29 @@ class AppDatabase {
           issues.add(msg);
         }
       }
+      final versionRows = await extDb.rawQuery('PRAGMA user_version');
+      final actualVersion = (versionRows.first.values.first as num).toInt();
+      if (actualVersion < 1 || actualVersion > schemaVersion) {
+        issues.add('Неподдерживаемая версия схемы SQLite: $actualVersion');
+      }
+      if (expectedSchemaVersion != null && actualVersion != expectedSchemaVersion) {
+        issues.add('Версия схемы SQLite ($actualVersion) не соответствует манифесту ($expectedSchemaVersion)');
+      }
+      if (actualVersion >= 2 && actualVersion <= schemaVersion) {
+        final orderColumns = await extDb.rawQuery('PRAGMA table_info(orders)');
+        final hasDeliveredAt = orderColumns
+            .any((row) => row['name']?.toString() == 'delivered_at');
+        if (!hasDeliveredAt) {
+          issues.add(
+            'Копия объявлена схемой $actualVersion, но в orders '
+            'отсутствует обязательная колонка delivered_at',
+          );
+        }
+      }
+      final foreignKeyIssues = await extDb.rawQuery('PRAGMA foreign_key_check');
+      if (foreignKeyIssues.isNotEmpty) {
+        issues.add('Обнаружены нарушения ссылочной целостности');
+      }
       final tables = await extDb.rawQuery(
         "SELECT name FROM sqlite_master WHERE type='table'",
       );
@@ -389,7 +566,16 @@ class AppDatabase {
         'recipes',
         'orders',
         'inventory_items',
+        'stock_lots',
+        'stock_movements',
+        'suppliers',
+        'purchases',
+        'production_runs',
+        'clients',
+        'work_items',
         'accounts',
+        'money_transactions',
+        'time_entries',
       ]) {
         if (!names.contains(req)) {
           issues.add('Отсутствует обязательная таблица $req');
@@ -652,10 +838,18 @@ class AppDatabase {
         'labor_hours': recipe.laborHours,
         'labor_rate_cents': recipe.laborRateCents,
         'packaging_cents': recipe.packagingCents,
+        'packaging_item_id': recipe.packaging?.itemId,
+        'packaging_qty': recipe.packaging?.qty,
+        'packaging_unit': recipe.packaging?.unit,
         'overhead_percent': recipe.overheadPercent,
         'margin_percent': recipe.marginPercent,
         'cost_cents': recipe.costCents,
         'recommended_price_cents': recipe.recommendedPriceCents,
+        'calculator_json': recipe.calculator != null
+            ? jsonEncode(recipe.calculator!.toJson())
+            : (recipe.calculatorRaw != null
+                ? jsonEncode(recipe.calculatorRaw)
+                : null),
         'shelf_life_hours': recipe.shelfLifeHours,
         'storage_condition': recipe.storageCondition,
         'favorite': recipe.favorite ? 1 : 0,
@@ -696,9 +890,41 @@ class AppDatabase {
     await _db.transaction((txn) async {
       final existing = await txn.query('orders', where: 'id = ?', whereArgs: [order.id]);
       final payments = await txn.query('money_transactions', columns: ['id'], where: 'order_id = ?', whereArgs: [order.id], limit: 1);
-      if (existing.isNotEmpty && (existing.first['stock_deducted'] == 1 || payments.isNotEmpty)) {
+      if (existing.isNotEmpty && (existing.first['stock_deducted'] == 1 ||
+          ((existing.first['paid_cents'] as num?)?.toInt() ?? 0) > 0 || payments.isNotEmpty)) {
         throw StateError('Заказ со списанием или оплатой нельзя редактировать.');
       }
+
+      final existingDeliveredAt =
+          existing.isEmpty ? null : existing.first['delivered_at'] as String?;
+      final existingStatus = existing.isEmpty
+          ? null
+          : _enumByName(
+              OrderStatus.values,
+              existing.first['status'] as String?,
+              OrderStatus.confirmed,
+            );
+      final wasRecognized = existingStatus != null &&
+          _isRevenueRecognizedStatus(existingStatus);
+      final willBeRecognized = _isRevenueRecognizedStatus(order.status);
+
+      String? deliveredAt;
+      if (!willBeRecognized) {
+        // Leaving delivered/closed (undo) clears the actual date so the order
+        // is not recognized in an old period.
+        deliveredAt = null;
+      } else if (wasRecognized) {
+        // delivered -> closed and ordinary edits never overwrite the first
+        // actual date. A legacy NULL stays NULL rather than being fabricated.
+        deliveredAt = existingDeliveredAt;
+      } else {
+        deliveredAt = order.deliveredAt != null && order.deliveredAt!.isNotEmpty
+            ? order.deliveredAt
+            : (existingDeliveredAt != null && existingDeliveredAt.isNotEmpty
+                ? existingDeliveredAt
+                : DateTime.now().toIso8601String());
+      }
+
       await txn.insert(
       'orders',
       {
@@ -719,6 +945,7 @@ class AppDatabase {
         'discount_cents': order.discountCents,
         'status': order.status.name,
         'due_date': order.dueDate,
+        'delivered_at': deliveredAt,
         'delivery_address': order.deliveryAddress,
         'wishes': order.wishes,
         'allergens': order.allergens,
@@ -733,20 +960,55 @@ class AppDatabase {
     });
   }
 
-  Future<void> updateOrderStatus(String orderId, OrderStatus status) async {
-    await _db.update(
-      'orders',
-      {'status': status.name},
-      where: 'id = ?',
-      whereArgs: [orderId],
-    );
+  Future<void> updateOrderStatus(
+    String orderId,
+    OrderStatus status, {
+    String? atIso,
+  }) async {
+    await _db.transaction((txn) async {
+      final rows =
+          await txn.query('orders', where: 'id = ?', whereArgs: [orderId]);
+      if (rows.isEmpty) return;
+
+      final currentStatus = _enumByName(
+        OrderStatus.values,
+        rows.first['status'] as String?,
+        OrderStatus.confirmed,
+      );
+      final currentDeliveredAt = rows.first['delivered_at'] as String?;
+      final wasRecognized = _isRevenueRecognizedStatus(currentStatus);
+      final willBeRecognized = _isRevenueRecognizedStatus(status);
+
+      String? nextDeliveredAt = currentDeliveredAt;
+      if (!wasRecognized && willBeRecognized) {
+        // First transition into delivered/closed records the real moment.
+        nextDeliveredAt = currentDeliveredAt != null &&
+                currentDeliveredAt.isNotEmpty
+            ? currentDeliveredAt
+            : (atIso ?? DateTime.now().toIso8601String());
+      } else if (wasRecognized && !willBeRecognized) {
+        // Undo of delivery closes the recognition window; a later redelivery
+        // gets a fresh actual date instead of reusing the undone one.
+        nextDeliveredAt = null;
+      }
+      // delivered <-> closed (and repeated same-status updates) keep the
+      // original actual date, including legacy NULL values.
+
+      await txn.update(
+        'orders',
+        {'status': status.name, 'delivered_at': nextDeliveredAt},
+        where: 'id = ?',
+        whereArgs: [orderId],
+      );
+    });
   }
 
   Future<void> deleteOrder(String orderId) async {
     await _db.transaction((txn) async {
       final rows = await txn.query('orders', where: 'id = ?', whereArgs: [orderId]);
       final payments = await txn.query('money_transactions', columns: ['id'], where: 'order_id = ?', whereArgs: [orderId], limit: 1);
-      if (rows.isNotEmpty && (rows.first['stock_deducted'] == 1 || payments.isNotEmpty)) {
+      if (rows.isNotEmpty && (rows.first['stock_deducted'] == 1 ||
+          ((rows.first['paid_cents'] as num?)?.toInt() ?? 0) > 0 || payments.isNotEmpty)) {
         throw StateError('Заказ со списанием или оплатой нельзя удалить.');
       }
       await txn.delete('orders', where: 'id = ?', whereArgs: [orderId]);
@@ -811,7 +1073,16 @@ class AppDatabase {
   }
 
   Future<void> upsertPurchase(Purchase p) async {
-    await _db.insert(
+    await _db.transaction((txn) async {
+      final existing = await txn.query('purchases', columns: ['status'],
+          where: 'id = ?', whereArgs: [p.id], limit: 1);
+      if (existing.isNotEmpty && existing.first['status'] == PurchaseStatus.received.name) {
+        throw StateError('Оприходованную закупку нельзя изменять.');
+      }
+      if (p.status == PurchaseStatus.received) {
+        throw StateError('Для приёмки используйте оприходование закупки.');
+      }
+      await txn.insert(
       'purchases',
       {
         'id': p.id,
@@ -828,7 +1099,8 @@ class AppDatabase {
         'status': p.status.name,
       },
       conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+      );
+    });
   }
 
   Future<void> upsertAccount(Account acc) async {
@@ -1373,6 +1645,7 @@ class AppDatabase {
     required MovementKind movementKind,
     required String reason,
     required String todayIso,
+    List<String>? movementIds,
   }) async {
     if (qty <= 0) return 0;
     final plan = await _planFefoInTxn(txn,
@@ -1410,8 +1683,9 @@ class AppDatabase {
         whereArgs: [lot.id],
       );
 
+      final movementId = newId('mv');
       await txn.insert('stock_movements', {
-        'id': newId('mv'),
+        'id': movementId,
         'kind': movementKind.name,
         'item_id': item.id,
         'item_name': item.name,
@@ -1422,7 +1696,7 @@ class AppDatabase {
         'reason': reason,
         'occurred_at': nowIso,
       });
-
+      movementIds?.add(movementId);
     }
 
     final nextOnHand =
@@ -1443,6 +1717,7 @@ class AppDatabase {
     required double scale,
     required Map<String, ({double qty, String unit})> outNeeds,
     required Set<String> visitedRecipes,
+    Map<String, Recipe>? snapshotRecipes,
   }) async {
     if (!visitedRecipes.add(recipe.id)) {
       throw StateError('Обнаружен цикл вложенных рецептов: ${recipe.title}.');
@@ -1471,13 +1746,25 @@ class AppDatabase {
           }
         }
       } else if (line.subRecipeId != null && line.subRecipeId!.isNotEmpty) {
-        final subRows = await txn.query(
-          'recipes',
-          where: 'id = ?',
-          whereArgs: [line.subRecipeId],
-        );
-        if (subRows.isEmpty) throw StateError('Вложенный рецепт ${line.name} не найден.');
-        final sub = _recipeFromRow(subRows.first);
+        final subId = line.subRecipeId!;
+        Recipe sub;
+        if (snapshotRecipes != null) {
+          final frozen = snapshotRecipes[subId];
+          if (frozen == null) {
+            throw StateError(
+              'Вложенный рецепт ${line.name} отсутствует в снимке состава заказа.',
+            );
+          }
+          sub = frozen;
+        } else {
+          final subRows = await txn.query(
+            'recipes',
+            where: 'id = ?',
+            whereArgs: [subId],
+          );
+          if (subRows.isEmpty) throw StateError('Вложенный рецепт ${line.name} не найден.');
+          sub = _recipeFromRow(subRows.first);
+        }
         // Check if semi inventory exists by exact name & has stock
         final invRows = await txn.query('inventory_items');
         InventoryItem? semiInv;
@@ -1513,6 +1800,7 @@ class AppDatabase {
           scale: subScale,
           outNeeds: outNeeds,
           visitedRecipes: visitedRecipes,
+          snapshotRecipes: snapshotRecipes,
         );
       } else {
         throw StateError('Ингредиент ${line.name} не привязан к складу или вложенному рецепту.');
@@ -1547,13 +1835,70 @@ class AppDatabase {
       };
       final allInvRows = await txn.query('inventory_items');
       final allInv = allInvRows.map(_inventoryFromRow).toList();
+      final allInvById = {for (final item in allInv) item.id: item};
 
       final rawNeeds = <String, ({double qty, String unit})>{};
       final finishedNeeds = <String, ({double qty, String unit})>{};
+      final packagingNeeds = <String, ({double qty, String unit})>{};
+
+      Future<void> addNeed(
+        Map<String, ({double qty, String unit})> target,
+        String itemId,
+        double qty,
+        String unit,
+      ) async {
+        if (!qty.isFinite || qty <= 0) {
+          throw StateError('Некорректное количество упаковки для списания.');
+        }
+        if (unit.trim().isEmpty) {
+          throw StateError('У упаковки не указана единица измерения.');
+        }
+        final prev = target[itemId];
+        if (prev == null) {
+          target[itemId] = (qty: qty, unit: unit);
+          return;
+        }
+        if (prev.unit == unit) {
+          target[itemId] = (qty: prev.qty + qty, unit: unit);
+          return;
+        }
+        final item = allInvById[itemId];
+        if (item == null) {
+          throw StateError('Позиция упаковки ($itemId) не найдена на складе.');
+        }
+        final converted = convertQtyWithDensity(
+          qty,
+          unit,
+          prev.unit,
+          densityGPerMl: item.density,
+        );
+        if (converted == null) {
+          throw StateError(
+            'Несовместимые единицы упаковки "$unit" и "${prev.unit}" для "${item.name}".',
+          );
+        }
+        target[itemId] = (qty: prev.qty + converted, unit: prev.unit);
+      }
 
       for (final line in items) {
-        final recipe = line.recipeId.isNotEmpty ? recipesById[line.recipeId] : null;
-        final lookupName = (recipe?.title ?? line.recipeTitle).trim().toLowerCase();
+        if (line.hasCorruptRecipeSnapshot) {
+          throw StateError(
+            'Снимок состава позиции "${line.recipeTitle}" повреждён. '
+            'Списание остановлено; восстановите заказ из исправной копии.',
+          );
+        }
+        if (line.hasCorruptPackagingLines) {
+          throw StateError(
+            'Снимок упаковки позиции "${line.recipeTitle}" повреждён. '
+            'Списание остановлено; восстановите заказ из исправной копии.',
+          );
+        }
+        final snapshot = line.recipeSnapshot;
+        final liveRecipe = line.recipeId.isNotEmpty ? recipesById[line.recipeId] : null;
+        final lookupName =
+            (snapshot?.title ?? liveRecipe?.title ?? line.recipeTitle)
+                .trim()
+                .toLowerCase();
 
         // Check if finished product already exists in stock with sufficient qty
         InventoryItem? finishedInv;
@@ -1567,11 +1912,21 @@ class AppDatabase {
 
         var usedFinished = false;
         if (finishedInv != null && finishedInv.qtyOnHand > 0) {
+          if (unitFamily(finishedInv.unit) == UnitFamily.count &&
+              line.packVariantMode == 'grams') {
+            throw StateError(
+              'Для позиции "${line.recipeTitle}" выбран вес, а готовые изделия '
+              'на складе учитываются в штуках. Нельзя определить количество '
+              'штук для списания; уточните единицу учёта.',
+            );
+          }
           final qtyNeeded = unitFamily(finishedInv.unit) == UnitFamily.mass &&
                   line.weightGrams > 0
               ? convertQty(line.weightGrams * line.qty, 'г', finishedInv.unit)
               : (unitFamily(finishedInv.unit) == UnitFamily.count
-                  ? line.qty.toDouble()
+                  ? line.qty * (line.packVariantMode == 'pieces'
+                      ? line.packVariantQuantity!
+                      : 1.0)
                   : null);
           if (qtyNeeded != null &&
               qtyNeeded > 0 &&
@@ -1585,30 +1940,88 @@ class AppDatabase {
         }
 
         if (!usedFinished) {
-          if (recipe == null) {
-            throw StateError(
-              'Для позиции "${line.recipeTitle}" не найден рецепт и нет готового изделия на складе.',
+          if (snapshot != null) {
+            // Snapshot mode never reads the live recipe tree. The frozen top
+            // recipe and all nested recipes come solely from item JSON.
+            final snapshotRecipes = recipeMapFromSnapshot(snapshot);
+            final snapshotRecipe =
+                snapshotRecipes[snapshot.recipeId] ?? snapshot.toRecipe();
+            final scale =
+                (line.weightGrams > 0 && snapshotRecipe.yieldGrams > 0)
+                    ? (line.weightGrams * line.qty) /
+                        snapshotRecipe.yieldGrams
+                    : line.qty.toDouble();
+            await _collectRecipeNeeds(
+              txn,
+              recipe: snapshotRecipe,
+              scale: scale,
+              outNeeds: rawNeeds,
+              visitedRecipes: <String>{},
+              snapshotRecipes: snapshotRecipes,
+            );
+          } else {
+            if (liveRecipe == null) {
+              throw StateError(
+                'Для позиции "${line.recipeTitle}" не найден рецепт и нет готового изделия на складе.',
+              );
+            }
+            final scale = (line.weightGrams > 0 && liveRecipe.yieldGrams > 0)
+                ? (line.weightGrams * line.qty) / liveRecipe.yieldGrams
+                : line.qty.toDouble();
+            await _collectRecipeNeeds(
+              txn,
+              recipe: liveRecipe,
+              scale: scale,
+              outNeeds: rawNeeds,
+              visitedRecipes: <String>{},
             );
           }
-          final scale = (line.weightGrams > 0 && recipe.yieldGrams > 0)
-              ? (line.weightGrams * line.qty) / recipe.yieldGrams
+        }
+
+        // Explicit packaging snapshot always wins: it was captured with the
+        // selected pack variant and is deducted once per ordered unit.
+        for (final packaging in line.packagingLines) {
+          if (!packaging.isLinked) continue;
+          await addNeed(
+            packagingNeeds,
+            packaging.itemId!,
+            packaging.qty * line.qty,
+            packaging.unit,
+          );
+        }
+
+        // Legacy items created before packaging snapshots existed must not
+        // invent packaging. A snapshot that already contains a batch packaging
+        // link is used only for a whole-batch item that is produced from raw
+        // stock in this order (not when a pre-produced finished item is used).
+        if (line.packagingLines.isEmpty &&
+            line.packVariantId == null &&
+            !usedFinished &&
+            snapshot?.packaging != null) {
+          final frozenRecipes = recipeMapFromSnapshot(snapshot!);
+          final frozen =
+              frozenRecipes[snapshot.recipeId] ?? snapshot.toRecipe();
+          final scale = (line.weightGrams > 0 && frozen.yieldGrams > 0)
+              ? (line.weightGrams * line.qty) / frozen.yieldGrams
               : line.qty.toDouble();
-          await _collectRecipeNeeds(
-            txn,
-            recipe: recipe,
-            scale: scale,
-            outNeeds: rawNeeds,
-            visitedRecipes: <String>{},
+          await addNeed(
+            packagingNeeds,
+            snapshot.packaging!.itemId,
+            snapshot.packaging!.qty * scale,
+            snapshot.packaging!.unit,
           );
         }
       }
 
-      if (finishedNeeds.isEmpty && rawNeeds.isEmpty) {
+      if (finishedNeeds.isEmpty &&
+          rawNeeds.isEmpty &&
+          packagingNeeds.isEmpty) {
         throw StateError(
           'В рецептах заказа нет позиций, привязанных к кладовой. Привяжите ингредиенты в рецепте или оприходуйте готовые изделия.',
         );
       }
 
+      final movementIds = <String>[];
       for (final entry in finishedNeeds.entries) {
         await _consumeItemFefoInTxn(
           txn,
@@ -1618,6 +2031,7 @@ class AppDatabase {
           movementKind: MovementKind.sale,
           reason: 'Выдача готового по заказу ${order.orderNumber}',
           todayIso: today,
+          movementIds: movementIds,
         );
       }
       for (final entry in rawNeeds.entries) {
@@ -1629,12 +2043,151 @@ class AppDatabase {
           movementKind: MovementKind.issue,
           reason: 'Списание на заказ ${order.orderNumber}',
           todayIso: today,
+          movementIds: movementIds,
         );
+      }
+      for (final entry in packagingNeeds.entries) {
+        await _consumeItemFefoInTxn(
+          txn,
+          itemId: entry.key,
+          qty: entry.value.qty,
+          unit: entry.value.unit,
+          movementKind: MovementKind.issue,
+          reason: 'Упаковка на заказ ${order.orderNumber}',
+          todayIso: today,
+          movementIds: movementIds,
+        );
+      }
+
+      final nowIso = DateTime.now().toIso8601String();
+      for (final movementId in movementIds) {
+        await txn.insert('order_stock_movements', {
+          'id': newId('osm'),
+          'order_id': order.id,
+          'movement_id': movementId,
+          'direction': 'consume',
+          'created_at': nowIso,
+          'reversed_at': null,
+        });
       }
 
       await txn.update(
         'orders',
         {'stock_deducted': 1},
+        where: 'id = ?',
+        whereArgs: [order.id],
+      );
+    });
+  }
+
+  /// Restores every stock movement recorded for [orderId] and clears the
+  /// deduction flag. Legacy orders without an exact movement link fail closed
+  /// instead of guessing what to restore.
+  Future<void> reverseOrderStockFefo(String orderId) async {
+    await _db.transaction((txn) async {
+      final ordRows = await txn.query(
+        'orders',
+        where: 'id = ?',
+        whereArgs: [orderId],
+      );
+      if (ordRows.isEmpty) throw StateError('Заказ не найден.');
+      final order = _orderFromRow(ordRows.first);
+      if (!order.stockDeducted) {
+        throw StateError('По заказу ${order.orderNumber} нет активного списания.');
+      }
+
+      final links = await txn.query(
+        'order_stock_movements',
+        where: "order_id = ? AND reversed_at IS NULL",
+        whereArgs: [order.id],
+      );
+      if (links.isEmpty) {
+        throw StateError(
+          'Для заказа ${order.orderNumber} нет точной связи со списаниями. '
+          'Автоматическая отмена недоступна; проверьте остатки вручную.',
+        );
+      }
+
+      final nowIso = DateTime.now().toIso8601String();
+      for (final link in links) {
+        final movementId = link['movement_id'] as String;
+        final movementRows = await txn.query(
+          'stock_movements',
+          where: 'id = ?',
+          whereArgs: [movementId],
+        );
+        if (movementRows.isEmpty) {
+          throw StateError(
+            'Движение $movementId не найдено; отмена остановлена, данные не изменены.',
+          );
+        }
+        final movement = _movementFromRow(movementRows.first);
+
+        if (movement.lotId != null) {
+          final lotRows = await txn.query(
+            'stock_lots',
+            where: 'id = ?',
+            whereArgs: [movement.lotId],
+          );
+          if (lotRows.isEmpty) {
+            throw StateError(
+              'Партия ${movement.lotId} не найдена; отмена остановлена, данные не изменены.',
+            );
+          }
+          final lot = _lotFromRow(lotRows.first);
+          await txn.update(
+            'stock_lots',
+            {
+              'remaining_qty': lot.remainingQty + movement.qty,
+              'status': StockLotStatus.active.name,
+            },
+            where: 'id = ?',
+            whereArgs: [lot.id],
+          );
+        }
+
+        final itemRows = await txn.query(
+          'inventory_items',
+          where: 'id = ?',
+          whereArgs: [movement.itemId],
+        );
+        if (itemRows.isEmpty) {
+          throw StateError(
+            'Позиция ${movement.itemId} не найдена; отмена остановлена, данные не изменены.',
+          );
+        }
+        final item = _inventoryFromRow(itemRows.first);
+        await txn.update(
+          'inventory_items',
+          {'qty_on_hand': item.qtyOnHand + movement.qty},
+          where: 'id = ?',
+          whereArgs: [item.id],
+        );
+
+        await txn.insert('stock_movements', {
+          'id': newId('mv'),
+          'kind': MovementKind.adjustment.name,
+          'item_id': movement.itemId,
+          'item_name': movement.itemName,
+          'lot_id': movement.lotId,
+          'qty': movement.qty,
+          'unit': movement.unit,
+          'total_cents': movement.totalCents,
+          'reason': 'Возврат при отмене списания заказа ${order.orderNumber}',
+          'occurred_at': nowIso,
+        });
+
+        await txn.update(
+          'order_stock_movements',
+          {'reversed_at': nowIso},
+          where: 'id = ?',
+          whereArgs: [link['id']],
+        );
+      }
+
+      await txn.update(
+        'orders',
+        {'stock_deducted': 0},
         where: 'id = ?',
         whereArgs: [order.id],
       );
@@ -1653,10 +2206,43 @@ class AppDatabase {
       final rows = await txn.query('recipes', where: 'id = ?', whereArgs: [recipeId]);
       if (rows.isEmpty) throw StateError('Рецепт не найден.');
       final recipe = _recipeFromRow(rows.first);
+      final scale = recipe.yieldGrams > 0
+          ? plannedGrams / recipe.yieldGrams
+          : 1.0;
       final needs = <String, ({double qty, String unit})>{};
       await _collectRecipeNeeds(txn, recipe: recipe,
-        scale: recipe.yieldGrams > 0 ? plannedGrams / recipe.yieldGrams : 1.0,
-        outNeeds: needs, visitedRecipes: <String>{});
+        scale: scale, outNeeds: needs, visitedRecipes: <String>{});
+      if (recipe.packaging != null) {
+        final link = recipe.packaging!;
+        final prev = needs[link.itemId];
+        if (prev == null) {
+          needs[link.itemId] = (qty: link.qty * scale, unit: link.unit);
+        } else {
+          final itemRows = await txn.query(
+            'inventory_items',
+            where: 'id = ?',
+            whereArgs: [link.itemId],
+          );
+          if (itemRows.isEmpty) {
+            throw StateError('Позиция упаковки (${link.itemId}) не найдена.');
+          }
+          final item = _inventoryFromRow(itemRows.first);
+          final converted = prev.unit == link.unit
+              ? link.qty * scale
+              : convertQtyWithDensity(
+                  link.qty * scale,
+                  link.unit,
+                  prev.unit,
+                  densityGPerMl: item.density,
+                );
+          if (converted == null) {
+            throw StateError(
+              'Несовместимые единицы упаковки "${link.unit}" и "${prev.unit}".',
+            );
+          }
+          needs[link.itemId] = (qty: prev.qty + converted, unit: prev.unit);
+        }
+      }
       if (needs.isEmpty) {
         throw StateError('В рецепте нет ингредиентов, привязанных к кладовой.');
       }
@@ -1692,6 +2278,9 @@ class AppDatabase {
       final recipe = _recipeFromRow(recRows.first);
 
       final scale = recipe.yieldGrams > 0 ? plannedGrams / recipe.yieldGrams : 1.0;
+      final allInvRows = await txn.query('inventory_items');
+      final allInv = allInvRows.map(_inventoryFromRow).toList();
+      final inventoryById = {for (final item in allInv) item.id: item};
       final needs = <String, ({double qty, String unit})>{};
       await _collectRecipeNeeds(
         txn,
@@ -1700,13 +2289,14 @@ class AppDatabase {
         outNeeds: needs,
         visitedRecipes: <String>{},
       );
-      if (needs.isEmpty) {
+      if (needs.isEmpty && recipe.packaging == null) {
         throw StateError(
           'В рецепте "${recipe.title}" нет ингредиентов, привязанных к кладовой.',
         );
       }
 
       final runId = newId('prod');
+      final movementIds = <String>[];
       var totalMaterialsCost = 0;
       for (final entry in needs.entries) {
         totalMaterialsCost += await _consumeItemFefoInTxn(
@@ -1717,17 +2307,46 @@ class AppDatabase {
           movementKind: MovementKind.productionOut,
           reason: 'Выпуск $runId',
           todayIso: today,
+          movementIds: movementIds,
         );
+      }
+
+      final packagingLines = <PackagingUsageSnapshot>[];
+      final packagingUsage = buildPackagingUsageSnapshot(
+        link: recipe.packaging,
+        manualCents: recipe.packaging == null ? recipe.packagingCents : 0,
+        label: recipe.title,
+        inventoryById: inventoryById,
+      );
+      if (recipe.packaging != null && packagingUsage == null) {
+        throw StateError(
+          'Упаковка рецепта "${recipe.title}" не найдена на складе или единицы несовместимы.',
+        );
+      }
+      if (packagingUsage != null) {
+        packagingLines.add(packagingUsage);
+        if (packagingUsage.isLinked) {
+          totalMaterialsCost += await _consumeItemFefoInTxn(
+            txn,
+            itemId: packagingUsage.itemId!,
+            qty: packagingUsage.qty * scale,
+            unit: packagingUsage.unit,
+            movementKind: MovementKind.productionOut,
+            reason: 'Выпуск $runId',
+            todayIso: today,
+            movementIds: movementIds,
+          );
+        } else {
+          totalMaterialsCost += (packagingUsage.manualCostCents * scale).round();
+        }
       }
 
       final targetKind = recipe.category.toLowerCase().contains('полуфабр')
           ? InventoryKind.semi
           : InventoryKind.finished;
 
-      final allInv = await txn.query('inventory_items');
       InventoryItem? outItem;
-      for (final row in allInv) {
-        final parsed = _inventoryFromRow(row);
+      for (final parsed in allInv) {
         if (parsed.kind == targetKind &&
             parsed.name.trim().toLowerCase() == recipe.title.trim().toLowerCase()) {
           outItem = parsed;
@@ -1795,8 +2414,9 @@ class AppDatabase {
         'created_at': nowIso,
       });
 
+      final outputMovementId = newId('mv');
       await txn.insert('stock_movements', {
-        'id': newId('mv'),
+        'id': outputMovementId,
         'kind': MovementKind.productionIn.name,
         'item_id': outItem.id,
         'item_name': outItem.name,
@@ -1818,6 +2438,22 @@ class AppDatabase {
         whereArgs: [outItem.id],
       );
 
+      RecipeSnapshot? recipeSnapshot;
+      String? recipeSnapshotError;
+      try {
+        final allRecipesRows = await txn.query('recipes');
+        final allRecipes = allRecipesRows.map(_recipeFromRow).toList();
+        recipeSnapshot = buildRecipeSnapshot(
+          recipe,
+          allRecipes: allRecipes,
+          capturedAt: nowIso,
+        );
+      } on Object catch (error) {
+        recipeSnapshotError = error is StateError
+            ? error.message
+            : 'не удалось зафиксировать снимок рецепта: $error';
+      }
+
       final run = ProductionRun(
         id: runId,
         recipeId: recipe.id,
@@ -1826,6 +2462,14 @@ class AppDatabase {
         actualGrams: actualGrams,
         totalCostCents: totalMaterialsCost,
         outputLotId: lotId,
+        outputItemId: outItem.id,
+        outputQty: addedInItemUnit,
+        outputUnit: outItem.unit,
+        packagingLines: List<PackagingUsageSnapshot>.unmodifiable(
+          packagingLines,
+        ),
+        recipeSnapshot: recipeSnapshot,
+        recipeSnapshotError: recipeSnapshotError,
         status: ProductionStatus.completed,
         createdAt: nowIso,
       );
@@ -1838,8 +2482,35 @@ class AppDatabase {
         'actual_grams': run.actualGrams,
         'total_cost_cents': run.totalCostCents,
         'output_lot_id': run.outputLotId,
+        'output_item_id': run.outputItemId,
+        'output_qty': run.outputQty,
+        'output_unit': run.outputUnit,
+        'packaging_json':
+            jsonEncode(run.packagingLines.map((e) => e.toJson()).toList()),
+        'recipe_snapshot_json': recipeSnapshot != null
+            ? jsonEncode(recipeSnapshot.toJson())
+            : null,
         'status': run.status.name,
         'created_at': run.createdAt,
+      });
+
+      for (final movementId in movementIds) {
+        await txn.insert('production_run_movements', {
+          'id': newId('prm'),
+          'run_id': run.id,
+          'movement_id': movementId,
+          'direction': 'consume',
+          'created_at': nowIso,
+          'reversed_at': null,
+        });
+      }
+      await txn.insert('production_run_movements', {
+        'id': newId('prm'),
+        'run_id': run.id,
+        'movement_id': outputMovementId,
+        'direction': 'output',
+        'created_at': nowIso,
+        'reversed_at': null,
       });
 
       return run;
@@ -1859,13 +2530,45 @@ class AppDatabase {
         throw StateError('Этот выпуск уже сторнирован.');
       }
 
-      final consumedMovements = await txn.query(
-        'stock_movements',
-        where: 'kind = ? AND reason = ?',
-        whereArgs: [MovementKind.productionOut.name, 'Выпуск ${run.id}'],
+      final nowIso = DateTime.now().toIso8601String();
+
+      // New runs keep an exact link from the run to every consumed movement.
+      // Legacy runs (created before the link table) fall back to the unique
+      // run id in the movement reason; anything else fails closed.
+      final links = await txn.query(
+        'production_run_movements',
+        where: "run_id = ? AND direction = 'consume' AND reversed_at IS NULL",
+        whereArgs: [run.id],
       );
-      if (consumedMovements.isEmpty) {
-        throw StateError('Для выпуска нет точной связи со списаниями. Автоматическое сторно недоступно; проверьте остатки вручную.');
+      final consumedMovements = <Map<String, dynamic>>[];
+      final linkedIds = <String>[];
+      if (links.isNotEmpty) {
+        for (final link in links) {
+          final movementRows = await txn.query(
+            'stock_movements',
+            where: 'id = ?',
+            whereArgs: [link['movement_id']],
+          );
+          if (movementRows.isEmpty) {
+            throw StateError(
+              'Движение ${link['movement_id']} не найдено; сторно остановлено, данные не изменены.',
+            );
+          }
+          consumedMovements.add(movementRows.first);
+          linkedIds.add(link['id'] as String);
+        }
+      } else {
+        final legacyRows = await txn.query(
+          'stock_movements',
+          where: 'kind = ? AND reason = ?',
+          whereArgs: [MovementKind.productionOut.name, 'Выпуск ${run.id}'],
+        );
+        if (legacyRows.isEmpty) {
+          throw StateError(
+            'Для выпуска нет точной связи со списаниями. Автоматическое сторно недоступно; проверьте остатки вручную.',
+          );
+        }
+        consumedMovements.addAll(legacyRows);
       }
 
       if (run.outputLotId != null) {
@@ -1926,56 +2629,69 @@ class AppDatabase {
       }
 
       // Restore only movements belonging to this run.
-      if (run.recipeId != null) {
-        for (final row in consumedMovements) {
-          final mv = _movementFromRow(row);
-          if (mv.lotId != null) {
-            final lRows = await txn.query(
-              'stock_lots',
-              where: 'id = ?',
-              whereArgs: [mv.lotId],
-            );
-            if (lRows.isNotEmpty) {
-              final l = _lotFromRow(lRows.first);
-              await txn.update(
-                'stock_lots',
-                {
-                  'remaining_qty': l.remainingQty + mv.qty,
-                  'status': StockLotStatus.active.name,
-                },
-                where: 'id = ?',
-                whereArgs: [l.id],
-              );
-            }
-          }
-          final iRows = await txn.query(
-            'inventory_items',
+      for (final row in consumedMovements) {
+        final mv = _movementFromRow(row);
+        if (mv.lotId != null) {
+          final lRows = await txn.query(
+            'stock_lots',
             where: 'id = ?',
-            whereArgs: [mv.itemId],
+            whereArgs: [mv.lotId],
           );
-          if (iRows.isNotEmpty) {
-            final item = _inventoryFromRow(iRows.first);
+          if (lRows.isNotEmpty) {
+            final l = _lotFromRow(lRows.first);
             await txn.update(
-              'inventory_items',
-              {'qty_on_hand': item.qtyOnHand + mv.qty},
+              'stock_lots',
+              {
+                'remaining_qty': l.remainingQty + mv.qty,
+                'status': StockLotStatus.active.name,
+              },
               where: 'id = ?',
-              whereArgs: [item.id],
+              whereArgs: [l.id],
             );
           }
-          await txn.insert('stock_movements', {
-            'id': newId('mv'),
-            'kind': MovementKind.adjustment.name,
-            'item_id': mv.itemId,
-            'item_name': mv.itemName,
-            'lot_id': mv.lotId,
-            'qty': mv.qty,
-            'unit': mv.unit,
-            'total_cents': mv.totalCents,
-            'reason': 'Возврат сырья при сторно выпуска "${run.recipeTitle}"',
-            'occurred_at': DateTime.now().toIso8601String(),
-          });
         }
+        final iRows = await txn.query(
+          'inventory_items',
+          where: 'id = ?',
+          whereArgs: [mv.itemId],
+        );
+        if (iRows.isNotEmpty) {
+          final item = _inventoryFromRow(iRows.first);
+          await txn.update(
+            'inventory_items',
+            {'qty_on_hand': item.qtyOnHand + mv.qty},
+            where: 'id = ?',
+            whereArgs: [item.id],
+          );
+        }
+        await txn.insert('stock_movements', {
+          'id': newId('mv'),
+          'kind': MovementKind.adjustment.name,
+          'item_id': mv.itemId,
+          'item_name': mv.itemName,
+          'lot_id': mv.lotId,
+          'qty': mv.qty,
+          'unit': mv.unit,
+          'total_cents': mv.totalCents,
+          'reason': 'Возврат сырья при сторно выпуска "${run.recipeTitle}"',
+          'occurred_at': DateTime.now().toIso8601String(),
+        });
       }
+
+      for (final linkId in linkedIds) {
+        await txn.update(
+          'production_run_movements',
+          {'reversed_at': nowIso},
+          where: 'id = ?',
+          whereArgs: [linkId],
+        );
+      }
+      await txn.update(
+        'production_run_movements',
+        {'reversed_at': nowIso},
+        where: "run_id = ? AND direction = 'output' AND reversed_at IS NULL",
+        whereArgs: [run.id],
+      );
 
       await txn.update(
         'production_runs',
@@ -2002,6 +2718,12 @@ class AppDatabase {
           await txn.query('orders', where: 'id = ?', whereArgs: [orderId]);
       if (ordRows.isEmpty) throw StateError('Заказ не найден.');
       final order = _orderFromRow(ordRows.first);
+      // There is currently no explicit overpayment workflow. Check against the
+      // latest row inside the transaction so concurrent payments cannot both
+      // consume the same outstanding balance.
+      if (amountCents > order.balanceDueCents) {
+        throw StateError('Сумма оплаты превышает оставшийся долг по заказу.');
+      }
 
       final accRows =
           await txn.query('accounts', where: 'id = ?', whereArgs: [accountId]);
@@ -2071,9 +2793,12 @@ class AppDatabase {
       if (due <= 0) {
         throw StateError('Заказ уже полностью оплачен.');
       }
-      final apply = customAmountCents != null
-          ? customAmountCents.clamp(0, due)
-          : (client.depositCents < due ? client.depositCents : due);
+      if (customAmountCents != null &&
+          (customAmountCents <= 0 || customAmountCents > due)) {
+        throw StateError('Сумма зачёта должна быть больше нуля и не превышать долг по заказу.');
+      }
+      final apply = customAmountCents ??
+          (client.depositCents < due ? client.depositCents : due);
       if (apply <= 0 || apply > client.depositCents) {
         throw StateError('Недостаточно депозита для зачёта.');
       }
@@ -2311,6 +3036,15 @@ class AppDatabase {
       if (origKind == TransactionKind.reversal ||
           origKind == TransactionKind.transfer) {
         throw StateError('Переводы и записи сторно не сторнируются.');
+      }
+
+      final category = orig['category'] as String?;
+      if (orig['order_id'] != null ||
+          category == 'Закупка сырья' ||
+          category == 'Пополнение депозита') {
+        throw StateError(
+          'Связанную оплату, закупку или депозит нельзя сторнировать отдельно от исходной операции.',
+        );
       }
 
       final existingRev = await txn.query(
@@ -2927,6 +3661,9 @@ class AppDatabase {
 
   // ==================== Row Mappers ====================
 
+  static bool _isRevenueRecognizedStatus(OrderStatus status) =>
+      status == OrderStatus.delivered || status == OrderStatus.closed;
+
   static T _enumByName<T extends Enum>(List<T> values, String? name, T fallback) {
     if (name == null) return fallback;
     for (final v in values) {
@@ -2940,6 +3677,46 @@ class AppDatabase {
     final packRaw = jsonDecode((r['pack_variants_json'] ?? '[]') as String) as List;
     final stepsRaw = jsonDecode((r['steps_json'] ?? '[]') as String) as List;
     final allRaw = jsonDecode((r['allergens_json'] ?? '[]') as String) as List;
+
+    PackagingLink? packaging;
+    final packagingItemId = r['packaging_item_id'] as String?;
+    final packagingQty = (r['packaging_qty'] as num?)?.toDouble();
+    final packagingUnit = r['packaging_unit'] as String?;
+    if (packagingItemId != null &&
+        packagingItemId.isNotEmpty &&
+        packagingQty != null &&
+        packagingUnit != null &&
+        packagingUnit.isNotEmpty) {
+      packaging = PackagingLink(
+        itemId: packagingItemId,
+        qty: packagingQty,
+        unit: packagingUnit,
+      );
+    }
+
+    CalculatorSnapshot? calculator;
+    String? calculatorError;
+    Object? calculatorRaw;
+    final calculatorJson = r['calculator_json'] as String?;
+    if (calculatorJson != null && calculatorJson.trim().isNotEmpty) {
+      try {
+        final decoded = jsonDecode(calculatorJson);
+        if (decoded is Map) {
+          calculator =
+              CalculatorSnapshot.fromJson(Map<String, dynamic>.from(decoded));
+        } else {
+          calculatorRaw = decoded;
+          calculatorError =
+              'calculator_json должен быть объектом, получен ${decoded.runtimeType}.';
+        }
+      } on Object catch (error) {
+        calculatorRaw = calculatorJson;
+        calculatorError = error is FormatException
+            ? error.message
+            : 'не удалось разобрать calculator_json: $error';
+      }
+    }
+
     return Recipe(
       id: r['id'] as String,
       title: r['title'] as String,
@@ -2964,11 +3741,15 @@ class AppDatabase {
       laborHours: (r['labor_hours'] as num?)?.toDouble() ?? 1.5,
       laborRateCents: (r['labor_rate_cents'] as num?)?.toInt() ?? 55000,
       packagingCents: (r['packaging_cents'] as num?)?.toInt() ?? 0,
+      packaging: packaging,
       overheadPercent: (r['overhead_percent'] as num?)?.toDouble() ?? 10,
       marginPercent: (r['margin_percent'] as num?)?.toDouble() ?? 45,
       costCents: (r['cost_cents'] as num?)?.toInt() ?? 0,
       recommendedPriceCents:
           (r['recommended_price_cents'] as num?)?.toInt() ?? 0,
+      calculator: calculator,
+      calculatorError: calculatorError,
+      calculatorRaw: calculatorRaw,
       shelfLifeHours: (r['shelf_life_hours'] as num?)?.toInt() ?? 72,
       storageCondition: r['storage_condition'] as String?,
       favorite: (r['favorite'] as num?)?.toInt() == 1,
@@ -3034,18 +3815,66 @@ class AppDatabase {
             PurchaseStatus.ordered),
       );
 
-  ProductionRun _productionFromRow(Map<String, dynamic> r) => ProductionRun(
-        id: r['id'] as String,
-        recipeId: r['recipe_id'] as String?,
-        recipeTitle: r['recipe_title'] as String,
-        plannedGrams: (r['planned_grams'] as num).toDouble(),
-        actualGrams: (r['actual_grams'] as num?)?.toDouble() ?? 0,
-        totalCostCents: (r['total_cost_cents'] as num?)?.toInt() ?? 0,
-        outputLotId: r['output_lot_id'] as String?,
-        status: _enumByName(ProductionStatus.values, r['status'] as String?,
-            ProductionStatus.completed),
-        createdAt: r['created_at'] as String,
-      );
+  ProductionRun _productionFromRow(Map<String, dynamic> r) {
+    final packagingLines = <PackagingUsageSnapshot>[];
+    final packagingJson = r['packaging_json'] as String?;
+    if (packagingJson != null && packagingJson.trim().isNotEmpty) {
+      try {
+        final decoded = jsonDecode(packagingJson);
+        if (decoded is List) {
+          for (final raw in decoded) {
+            if (raw is Map) {
+              packagingLines.add(
+                PackagingUsageSnapshot.fromJson(Map<String, dynamic>.from(raw)),
+              );
+            }
+          }
+        }
+      } on Object {
+        // History must stay readable even when an auxiliary packaging snapshot
+        // is damaged: the monetary total is stored on the run itself.
+      }
+    }
+
+    RecipeSnapshot? recipeSnapshot;
+    String? recipeSnapshotError;
+    final snapshotJson = r['recipe_snapshot_json'] as String?;
+    if (snapshotJson != null && snapshotJson.trim().isNotEmpty) {
+      try {
+        final decoded = jsonDecode(snapshotJson);
+        if (decoded is Map) {
+          recipeSnapshot =
+              RecipeSnapshot.fromJson(Map<String, dynamic>.from(decoded));
+        } else {
+          recipeSnapshotError =
+              'recipe_snapshot_json должен быть объектом JSON, получен ${decoded.runtimeType}.';
+        }
+      } on Object catch (error) {
+        recipeSnapshotError = error is FormatException
+            ? error.message
+            : 'не удалось разобрать recipe_snapshot_json: $error';
+      }
+    }
+
+    return ProductionRun(
+      id: r['id'] as String,
+      recipeId: r['recipe_id'] as String?,
+      recipeTitle: r['recipe_title'] as String,
+      plannedGrams: (r['planned_grams'] as num).toDouble(),
+      actualGrams: (r['actual_grams'] as num?)?.toDouble() ?? 0,
+      totalCostCents: (r['total_cost_cents'] as num?)?.toInt() ?? 0,
+      outputLotId: r['output_lot_id'] as String?,
+      outputItemId: r['output_item_id'] as String?,
+      outputQty: (r['output_qty'] as num?)?.toDouble() ?? 0,
+      outputUnit: r['output_unit'] as String?,
+      packagingLines: List<PackagingUsageSnapshot>.unmodifiable(packagingLines),
+      recipeSnapshot: recipeSnapshot,
+      recipeSnapshotError: recipeSnapshotError,
+      status: _enumByName(ProductionStatus.values, r['status'] as String?,
+          ProductionStatus.completed),
+      createdAt: r['created_at'] as String,
+    );
+  }
 
   Client _clientFromRow(Map<String, dynamic> r) => Client(
         id: r['id'] as String,
@@ -3081,6 +3910,7 @@ class AppDatabase {
       status: _enumByName(
           OrderStatus.values, r['status'] as String?, OrderStatus.confirmed),
       dueDate: r['due_date'] as String?,
+      deliveredAt: r['delivered_at'] as String?,
       deliveryAddress: r['delivery_address'] as String?,
       wishes: r['wishes'] as String?,
       allergens: r['allergens'] as String?,

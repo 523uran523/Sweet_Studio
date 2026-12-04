@@ -1,5 +1,108 @@
 import '../data/models.dart';
 
+/// Captures the complete composition tree of [recipe].
+///
+/// The returned snapshot is immutable and self-contained: sub-recipes are
+/// copied recursively by id, so later edits or deletion of any recipe cannot
+/// change FEFO deduction for an order item that owns this snapshot.
+RecipeSnapshot buildRecipeSnapshot(
+  Recipe recipe, {
+  required List<Recipe> allRecipes,
+  String? capturedAt,
+}) {
+  final byId = {for (final r in allRecipes) r.id: r};
+  final stamp = capturedAt ?? DateTime.now().toIso8601String();
+
+  RecipeSnapshot walk(Recipe current, Set<String> path) {
+    if (!path.add(current.id)) {
+      throw StateError('Обнаружен цикл вложенных рецептов: ${current.title}.');
+    }
+    try {
+      final nested = <String, RecipeSnapshot>{};
+      for (final line in current.ingredients) {
+        final subId = line.subRecipeId;
+        if (subId == null || subId.isEmpty) continue;
+        final sub = byId[subId];
+        // A missing sub-recipe cannot be frozen. Keep the line so the order
+        // still records what was requested; deduction will report the gap
+        // instead of silently using a later live recipe.
+        if (sub == null) continue;
+        nested[subId] = walk(sub, path);
+      }
+      return RecipeSnapshot(
+        recipeId: current.id,
+        version: current.version,
+        title: current.title,
+        category: current.category,
+        yieldGrams: current.yieldGrams,
+        yieldPortions: current.yieldPortions,
+        ingredients: List<RecipeIngredientLine>.unmodifiable(
+          current.ingredients,
+        ),
+        nestedRecipes: Map<String, RecipeSnapshot>.unmodifiable(nested),
+        packaging: current.packaging,
+        packagingCents: current.packagingCents,
+        capturedAt: stamp,
+      );
+    } finally {
+      path.remove(current.id);
+    }
+  }
+
+  return walk(recipe, <String>{});
+}
+
+/// Flattens a snapshot tree for the in-memory FEFO walker.
+///
+/// Only ids present in the snapshot are returned. The database is never
+/// consulted in this mode, which is what keeps deleted or changed nested
+/// recipes from affecting historical orders.
+Map<String, Recipe> recipeMapFromSnapshot(RecipeSnapshot snapshot) {
+  final out = <String, Recipe>{};
+  void add(RecipeSnapshot current) {
+    if (out.containsKey(current.recipeId)) return;
+    out[current.recipeId] = current.toRecipe();
+    for (final nested in current.nestedRecipes.values) {
+      add(nested);
+    }
+  }
+
+  add(snapshot);
+  return out;
+}
+
+/// Adds snapshots only to items that do not have one yet and are genuinely new
+/// composition decisions.
+///
+/// Existing items in [existingItemIds] never receive or replace a snapshot.
+/// Items with a corrupt snapshot are also skipped — they must remain flagged.
+/// This intentionally keeps legacy orders legacy: editing their delivery,
+/// quantity or price must not manufacture a historical composition. A new item
+/// added to an existing order, or any item of a new order, is snapshotted.
+List<OrderItem> ensureOrderItemSnapshots({
+  required List<OrderItem> items,
+  required List<Recipe> recipes,
+  Set<String> existingItemIds = const {},
+  bool isNewOrder = false,
+  String? capturedAt,
+}) {
+  final byId = {for (final r in recipes) r.id: r};
+  return items.map((item) {
+    if (item.recipeSnapshot != null || item.hasCorruptRecipeSnapshot) return item;
+    if (item.recipeId.isEmpty) return item;
+    if (!isNewOrder && existingItemIds.contains(item.id)) return item;
+    final recipe = byId[item.recipeId];
+    if (recipe == null) return item;
+    return item.copyWith(
+      recipeSnapshot: buildRecipeSnapshot(
+        recipe,
+        allRecipes: recipes,
+        capturedAt: capturedAt,
+      ),
+    );
+  }).toList();
+}
+
 class OrderItemsTotals {
   const OrderItemsTotals({
     required this.totalWeightGrams,

@@ -251,16 +251,25 @@ class CashTotalsResult {
     required this.expenseCents,
     required this.netCents,
     required this.reversedIds,
+    required this.unresolvedReversalCount,
   });
 
   final int incomeCents;
   final int expenseCents;
   final int netCents;
   final Set<String> reversedIds;
+  final int unresolvedReversalCount;
 }
 
-CashTotalsResult netCashTotals(List<MoneyTransaction> transactions) {
-  final txMap = <String, MoneyTransaction>{};
+CashTotalsResult netCashTotals(
+  List<MoneyTransaction> transactions, {
+  List<MoneyTransaction>? history,
+}) {
+  // The period controls totals; older originals are needed only to identify
+  // the direction of reversals that happened inside that period.
+  final txMap = <String, MoneyTransaction>{
+    for (final t in history ?? transactions) t.id: t,
+  };
   final reversedIds = <String>{};
   for (final t in transactions) {
     txMap[t.id] = t;
@@ -271,6 +280,7 @@ CashTotalsResult netCashTotals(List<MoneyTransaction> transactions) {
 
   var incomeCents = 0;
   var expenseCents = 0;
+  var unresolvedReversalCount = 0;
   for (final t in transactions) {
     if (t.kind == TransactionKind.income) {
       incomeCents += t.amountCents;
@@ -280,8 +290,11 @@ CashTotalsResult netCashTotals(List<MoneyTransaction> transactions) {
       final orig = t.reversesId != null ? txMap[t.reversesId!] : null;
       if (orig?.kind == TransactionKind.expense) {
         expenseCents -= t.amountCents;
-      } else {
+      } else if (orig?.kind == TransactionKind.income) {
         incomeCents -= t.amountCents;
+      } else {
+        // No safe sign can be inferred from a missing or invalid original.
+        unresolvedReversalCount++;
       }
     }
   }
@@ -291,7 +304,164 @@ CashTotalsResult netCashTotals(List<MoneyTransaction> transactions) {
     expenseCents: expenseCents,
     netCents: incomeCents - expenseCents,
     reversedIds: reversedIds,
+    unresolvedReversalCount: unresolvedReversalCount,
   );
+}
+
+/// Stable fingerprint of everything that feeds the material part of a recipe
+/// calculation. A saved calculator snapshot is only reusable while this value
+/// is unchanged; otherwise the historical calculation is stale and must not be
+/// silently presented as current.
+String recipeMaterialsFingerprint(Recipe recipe) {
+  final buffer = StringBuffer();
+  for (final line in recipe.ingredients) {
+    buffer
+      ..write(line.itemId ?? '')
+      ..write('|')
+      ..write(line.subRecipeId ?? '')
+      ..write('|')
+      ..write(line.name)
+      ..write('|')
+      ..write(line.qty)
+      ..write('|')
+      ..write(line.unit)
+      ..write('|')
+      ..write(line.lossPercent)
+      ..write('|')
+      ..write(line.priceCents)
+      ..write('|')
+      ..write(line.priceUnit)
+      ..write('|')
+      ..write(line.isPackaging ? 1 : 0)
+      ..write(';');
+  }
+  final packaging = recipe.packaging;
+  buffer
+    ..write('pkg:')
+    ..write(packaging?.itemId ?? '')
+    ..write('|')
+    ..write(packaging?.qty ?? 0)
+    ..write('|')
+    ..write(packaging?.unit ?? '')
+    ..write('|')
+    ..write(recipe.packagingCents);
+  return buffer.toString();
+}
+
+int recipeMaterialsCostCents(Recipe recipe) {
+  return recipe.ingredients.fold<int>(0, (sum, line) {
+    final quantity = effectiveQuantity(line.qty, line.lossPercent) ?? line.qty;
+    return sum +
+        resourceLineTotalCents(
+          qty: quantity,
+          qtyUnit: line.unit,
+          priceCents: line.priceCents,
+          priceUnit: line.priceUnit,
+        );
+  });
+}
+
+PricingMode pricingModeFromName(String name) {
+  for (final mode in PricingMode.values) {
+    if (mode.name == name) return mode;
+  }
+  return PricingMode.markup;
+}
+
+CalculatorInput calculatorInputFromSnapshot(CalculatorSnapshot snapshot) {
+  return CalculatorInput(
+    materialsCents: snapshot.materialsCents,
+    laborHours: snapshot.laborHours,
+    laborRateCents: snapshot.laborRateCents,
+    pieceworkCents: snapshot.pieceworkCents,
+    otherCents: snapshot.otherCents,
+    overheadPercent: snapshot.overheadPercent,
+    overheadFixedCents: snapshot.overheadFixedCents,
+    marginPercent: snapshot.marginPercent,
+    pricingMode: pricingModeFromName(snapshot.pricingMode),
+    targetMarginPercent: snapshot.targetMarginPercent,
+    fixedPriceCents: snapshot.fixedPriceCents,
+    packagingCents: snapshot.packagingCents,
+    shippingCents: snapshot.shippingCents,
+    storageCents: snapshot.storageCents,
+    returnShippingCents: snapshot.returnShippingCents,
+    buyoutPercent: snapshot.buyoutPercent,
+    commissionPercent: snapshot.commissionPercent,
+    advertisingPercent: snapshot.advertisingPercent,
+    acquiringPercent: snapshot.acquiringPercent,
+    finishedDefectPercent: snapshot.finishedDefectPercent,
+  );
+}
+
+CalculatorSnapshot buildCalculatorSnapshot({
+  required Recipe recipe,
+  required CalculatorInput input,
+  required CalculatorTotals totals,
+  String? capturedAt,
+}) {
+  return CalculatorSnapshot(
+    materialsCents: input.materialsCents,
+    laborHours: input.laborHours,
+    laborRateCents: input.laborRateCents,
+    pieceworkCents: input.pieceworkCents,
+    otherCents: input.otherCents,
+    overheadPercent: input.overheadPercent,
+    overheadFixedCents: input.overheadFixedCents,
+    marginPercent: input.marginPercent,
+    pricingMode: input.pricingMode.name,
+    targetMarginPercent: input.targetMarginPercent,
+    fixedPriceCents: input.fixedPriceCents,
+    packagingCents: input.packagingCents,
+    shippingCents: input.shippingCents,
+    storageCents: input.storageCents,
+    returnShippingCents: input.returnShippingCents,
+    buyoutPercent: input.buyoutPercent,
+    commissionPercent: input.commissionPercent,
+    advertisingPercent: input.advertisingPercent,
+    acquiringPercent: input.acquiringPercent,
+    finishedDefectPercent: input.finishedDefectPercent,
+    productionCostCents: totals.productionCostCents,
+    costCents: totals.costCents,
+    priceCents: totals.priceCents,
+    materialsFingerprint: recipeMaterialsFingerprint(recipe),
+    capturedAt: capturedAt ?? DateTime.now().toIso8601String(),
+  );
+}
+
+/// Reconstructs a calculation only when it is provably reproducible.
+///
+/// * A saved snapshot is used when its material fingerprint still matches.
+/// * A legacy recipe (no snapshot) is used only when its stored cost exactly
+///   matches a calculation from the stored ingredients and parameters.
+/// * Everything else returns `null`, so callers fail closed instead of
+///   inventing a cost for old or manually overridden records.
+CalculatorTotals? reconstructRecipeCalculatorTotals(Recipe recipe) {
+  if (recipe.calculatorError != null) return null;
+  final snapshot = recipe.calculator;
+  if (snapshot != null) {
+    if (snapshot.materialsFingerprint != recipeMaterialsFingerprint(recipe)) {
+      return null;
+    }
+    final totals = computeCalculatorTotals(calculatorInputFromSnapshot(snapshot));
+    if (totals.productionCostCents != snapshot.productionCostCents ||
+        totals.costCents != snapshot.costCents) {
+      return null;
+    }
+    return totals;
+  }
+
+  final totals = computeCalculatorTotals(
+    CalculatorInput(
+      materialsCents: recipeMaterialsCostCents(recipe),
+      laborHours: recipe.laborHours,
+      laborRateCents: recipe.laborRateCents,
+      packagingCents: recipe.packagingCents,
+      overheadPercent: recipe.overheadPercent,
+      marginPercent: recipe.marginPercent,
+    ),
+  );
+  if (recipe.costCents != totals.costCents) return null;
+  return totals;
 }
 
 /// Checks if adding [candidateSubRecipeId] inside [parentRecipeId] would form a cycle.

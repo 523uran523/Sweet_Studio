@@ -60,14 +60,14 @@ class _SettingsHelpScreenState extends State<SettingsHelpScreen> {
         builder: (ctx) => AlertDialog(
           title: const Text('Резервная копия подготовлена'),
           content: Text(
-            'Архив ($sizeKb КБ) содержит базу и фотографии. Сейчас он находится во временной папке и может быть удалён системой. Нажмите «Сохранить / Отправить» и выберите место вне телефона.',
+            'Архив ($sizeKb КБ) содержит базу и фотографии. Сейчас он находится во временной папке и может быть удалён системой. Сохраните копию отдельно от телефона.',
           ),
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(ctx),
               child: const Text('Готово'),
             ),
-            FilledButton.icon(
+            OutlinedButton.icon(
               onPressed: () async {
                 Navigator.pop(ctx);
                 await SharePlus.instance.share(
@@ -78,7 +78,31 @@ class _SettingsHelpScreenState extends State<SettingsHelpScreen> {
                 );
               },
               icon: const Icon(Icons.share, size: 18),
-              label: const Text('Сохранить / Отправить'),
+              label: const Text('Поделиться'),
+            ),
+            FilledButton.icon(
+              onPressed: () async {
+                try {
+                  final bytes = await zipFile.readAsBytes();
+                  final result = await FilePicker.platform.saveFile(
+                    dialogTitle: 'Сохранить резервную копию',
+                    fileName: zipFile.uri.pathSegments.last,
+                    type: FileType.custom,
+                    allowedExtensions: ['zip'],
+                    bytes: bytes,
+                  );
+                  if (result != null && ctx.mounted) {
+                    Navigator.pop(ctx);
+                    if (mounted) {
+                      showAtelierMessage(context, 'Запрос сохранения передан системе. Проверьте копию в выбранном месте.');
+                    }
+                  }
+                } catch (e) {
+                  if (mounted) showAtelierMessage(context, 'Не удалось сохранить копию: $e', isError: true);
+                }
+              },
+              icon: const Icon(Icons.save_alt, size: 18),
+              label: const Text('Сохранить файл'),
             ),
           ],
         ),
@@ -108,39 +132,29 @@ class _SettingsHelpScreenState extends State<SettingsHelpScreen> {
       if (!mounted) return;
 
       final counts = inspection.manifest.recordCounts;
-      final confirmed = await showDialog<bool>(
+      await showDialog<void>(
         context: context,
         builder: (ctx) => AlertDialog(
-          title: const Text('Подтвердите восстановление'),
-          content: Text(
+          title: const Text('Проверка резервной копии'),
+          content: SingleChildScrollView(child: Text(
             'Проверка SHA-256 и целостности SQLite пройдена.\n\n'
             'Дата копии: ${inspection!.manifest.createdAt.substring(0, 10)}\n'
             'Рецептов: ${counts['recipes'] ?? 0} · Заказов: ${counts['orders'] ?? 0}\n'
             'Клиентов: ${counts['clients'] ?? 0} · Фото: ${inspection.mediaCount}\n\n'
-            'Текущие данные на устройстве будут заменены на содержимое архива.',
-          ),
+            'Восстановление временно недоступно, пока не завершена защита от прерывания. '
+            'Данные устройства не изменены. Сохраните этот ZIP для будущего восстановления.',
+          )),
           actions: [
             TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: const Text('Отмена'),
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Закрыть'),
             ),
-            FilledButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('Восстановить'),
-            ),
+
           ],
         ),
       );
 
-      if (confirmed == true && mounted) {
-        await store.restoreFromInspection(inspection);
-        _nameCtrl.text = store.profile.studioName;
-        _sloganCtrl.text = store.profile.slogan;
-        await _refreshMediaSize();
-        if (mounted) {
-          showAtelierMessage(context, 'Данные и фотографии успешно восстановлены.');
-        }
-      }
+
     } catch (e) {
       if (mounted) {
         showAtelierMessage(
@@ -262,26 +276,37 @@ class _SettingsHelpScreenState extends State<SettingsHelpScreen> {
                     icon: const Icon(Icons.archive_outlined, size: 18),
                     label: const Text('Экспорт ZIP'),
                   ),
-                  OutlinedButton.icon(
-                    onPressed: _busyBackup ? null : _pickAndRestoreBackup,
-                    icon: const Icon(Icons.restore, size: 18),
-                    label: const Text('Восстановить из ZIP'),
-                  ),
-                  OutlinedButton.icon(
-                    onPressed: () async {
-                      final issues = await store.db.checkIntegrity();
-                      if (context.mounted) {
-                        showAtelierMessage(
-                          context,
-                          issues.isEmpty
-                              ? 'Проверка SQLite пройдена: ошибок нет.'
-                              : 'Проблемы БД: ${issues.join(', ')}',
-                          isError: issues.isNotEmpty,
-                        );
+                  PopupMenuButton<String>(
+                    clipBehavior: Clip.antiAlias,
+                    enabled: !_busyBackup,
+                    tooltip: 'Действия с резервной копией',
+                    onSelected: (action) async {
+                      if (action == 'inspect') {
+                        await _pickAndRestoreBackup();
+                      } else if (action == 'integrity') {
+                        final issues = await store.db.checkIntegrity();
+                        if (context.mounted) {
+                          showAtelierMessage(
+                            context,
+                            issues.isEmpty
+                                ? 'Проверка SQLite пройдена: ошибок нет.'
+                                : 'Проблемы БД: ${issues.join(', ')}',
+                            isError: issues.isNotEmpty,
+                          );
+                        }
                       }
                     },
-                    icon: const Icon(Icons.verified_outlined, size: 18),
-                    label: const Text('Проверить БД'),
+                    itemBuilder: (_) => const [
+                      PopupMenuItem(value: 'inspect', child: Text('Проверить ZIP')),
+                      PopupMenuItem(value: 'integrity', child: Text('Проверить базу данных')),
+                    ],
+                    child: const Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [Text('Ещё'), SizedBox(width: 4), Icon(Icons.arrow_drop_down)],
+                      ),
+                    ),
                   ),
                 ],
               ),
@@ -293,15 +318,27 @@ class _SettingsHelpScreenState extends State<SettingsHelpScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text(
-                'Уведомления на устройстве',
-                style: TextStyle(fontWeight: FontWeight.w700, fontSize: 15),
+              Row(
+                children: [
+                  const Expanded(
+                    child: Text('Уведомления на устройстве', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 15)),
+                  ),
+                  IconButton(
+                    tooltip: 'Как работают уведомления',
+                    icon: const Icon(Icons.info_outline),
+                    onPressed: () => showDialog<void>(
+                      context: context,
+                      builder: (dialogContext) => AlertDialog(
+                        title: const Text('Уведомления'),
+                        content: const Text('Выдачи и задачи планируются на 9:00 на ближайшие 90 дней. Android может доставить их позже. После смены часового пояса откройте приложение. Остатки и сроки партий видны в колокольчике приложения.'),
+                        actions: [TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('Понятно'))],
+                      ),
+                    ),
+                  ),
+                ],
               ),
-              const SizedBox(height: 4),
-              Text(
-                'Даже при отказе в системных push-уведомлениях напоминания всегда видны в колокольчике приложения.',
-                style: TextStyle(fontSize: 12, color: p.textMuted),
-              ),
+              if (store.reminderScheduleError != null)
+                Text(store.reminderScheduleError!, style: TextStyle(color: p.warning)),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
                 value: prof.notifyOrders,
@@ -314,7 +351,7 @@ class _SettingsHelpScreenState extends State<SettingsHelpScreen> {
                 value: prof.notifyTasks,
                 onChanged: (v) =>
                     store.updateProfile(prof.copyWith(notifyTasks: v)),
-                title: const Text('Просроченные задачи'),
+                title: const Text('Напоминания о задачах'),
               ),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
@@ -340,8 +377,8 @@ class _SettingsHelpScreenState extends State<SettingsHelpScreen> {
                           showAtelierMessage(
                             context,
                             ok
-                                ? 'Системные уведомления Android разрешены.'
-                                : 'Разрешение не выдано — напоминания доступны внутри приложения.',
+                                ? 'Системные уведомления разрешены, расписание обновлено.'
+                                : 'Не удалось включить уведомления или обновить расписание. Проверьте разрешение Android и часовой пояс.',
                             isError: !ok,
                           );
                         }
@@ -416,16 +453,6 @@ class _SettingsHelpScreenState extends State<SettingsHelpScreen> {
                 spacing: 8,
                 runSpacing: 8,
                 children: [
-                  OutlinedButton.icon(
-                    onPressed: () async {
-                      await store.loadDemoWorkspace();
-                      if (context.mounted) {
-                        showAtelierMessage(context, 'Демо-данные загружены.');
-                      }
-                    },
-                    icon: const Icon(Icons.auto_awesome_outlined, size: 18),
-                    label: const Text('Загрузить демо-пример'),
-                  ),
                   OutlinedButton.icon(
                     onPressed: () async {
                       final ok = await showDialog<bool>(

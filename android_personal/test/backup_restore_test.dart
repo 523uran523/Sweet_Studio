@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:convert';
 import 'dart:typed_data';
 import 'package:archive/archive.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -7,9 +8,185 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:sweet_studio_personal/core/backup_service.dart';
 import 'package:sweet_studio_personal/core/media_store.dart';
 import 'package:sweet_studio_personal/data/app_database.dart';
+import 'package:sweet_studio_personal/data/draft_storage.dart';
+import 'package:sweet_studio_personal/state/studio_store.dart';
 
 void main() {
   sqfliteFfiInit();
+
+  test('failed rollback keeps the snapshot in app support, outside cache', () async {
+    final ws = await _BackupTestWorkspace.create();
+    addTearDown(ws.dispose);
+    final support = Directory(p.join(ws.sandbox.path, 'support'));
+    await support.create();
+    await ws.db.seedDemoData(todayIso: '2026-05-01');
+    await ws.media.savePhotoBytes(Uint8List.fromList([1, 2, 3]), preferredName: 'backup.jpg');
+    final zip = await BackupService.createBackupZip(db: ws.db, mediaStore: ws.media, outputDir: ws.exportDir);
+    final inspection = await BackupService.inspectBackupZip(
+      zipPath: zip.path, tempRoot: ws.tempDir, dbFactory: databaseFactoryFfi,
+    );
+    addTearDown(inspection.dispose);
+    await ws.db.clearAllBusinessData(isDemoMode: false);
+    await ws.media.clearAllMedia();
+    await ws.media.savePhotoBytes(Uint8List.fromList([9, 8, 7]), preferredName: 'live.jpg');
+    final store = StudioStore(
+      db: ws.db,
+      mediaStore: _FailingSaveAndRollbackMediaStore(ws.media.rootDir, failSaveOn: 'backup.jpg'),
+      drafts: DraftStorage(), supportDirectoryProvider: () async => support,
+    );
+    addTearDown(store.dispose);
+    BackupRestoreException? failure;
+    try {
+      await BackupService.restoreFromInspection(
+        inspection: inspection, targetDb: ws.db,
+        targetMedia: store.mediaStore, tempRoot: support,
+      );
+    } on BackupRestoreException catch (error) {
+      failure = error;
+    }
+    expect(failure, isNotNull);
+    final retained = failure!.recoveryDirectory!;
+    expect(p.isWithin(support.path, retained), isTrue);
+    expect(p.isWithin(ws.tempDir.path, retained), isFalse);
+    expect(await File(p.join(retained, 'prev.db')).exists(), isTrue);
+    expect(await File(p.join(retained, 'prev_media', 'live.jpg')).readAsBytes(), [9, 8, 7]);
+  });
+
+  test('oversized database is rejected before read and remains usable', () async {
+    final ws = await _BackupTestWorkspace.create();
+    addTearDown(ws.dispose);
+    await ws.db.seedDemoData(todayIso: '2026-05-01');
+    final before = await ws.db.getRecordCounts();
+    await expectLater(() => ws.db.exportDatabaseBytes(maxBytes: 1), throwsStateError);
+    expect(await ws.db.getRecordCounts(), before);
+  });
+
+  test('application blocks unsafe restore before modifying database or photos', () async {
+    final ws = await _BackupTestWorkspace.create();
+    addTearDown(ws.dispose);
+    await ws.db.seedDemoData(todayIso: '2026-05-01');
+    await ws.media.savePhotoBytes(Uint8List.fromList([1, 2, 3]), preferredName: 'live.jpg');
+    final zip = await BackupService.createBackupZip(db: ws.db, mediaStore: ws.media, outputDir: ws.exportDir);
+    final inspection = await BackupService.inspectBackupZip(
+      zipPath: zip.path, tempRoot: ws.tempDir, dbFactory: databaseFactoryFfi,
+    );
+    addTearDown(inspection.dispose);
+    final before = await ws.db.getRecordCounts();
+    final store = StudioStore(db: ws.db, mediaStore: ws.media, drafts: DraftStorage());
+    addTearDown(store.dispose);
+    await expectLater(() => store.restoreFromInspection(inspection), throwsStateError);
+    expect(await ws.db.getRecordCounts(), before);
+    expect(await ws.media.resolvePhotoFile('live.jpg')!.readAsBytes(), [1, 2, 3]);
+  });
+
+  for (final changedPart in ['database', 'photo']) {
+    test('restore rejects $changedPart changed after inspection', () async {
+      final ws = await _BackupTestWorkspace.create();
+      addTearDown(ws.dispose);
+      await ws.db.seedDemoData(todayIso: '2026-05-01');
+      final backupPhoto = await ws.media.savePhotoBytes(
+        Uint8List.fromList([1, 2, 3]), preferredName: 'backup.jpg',
+      );
+      final zip = await BackupService.createBackupZip(
+        db: ws.db, mediaStore: ws.media, outputDir: ws.exportDir,
+      );
+      final inspection = await BackupService.inspectBackupZip(
+        zipPath: zip.path, tempRoot: ws.tempDir, dbFactory: databaseFactoryFfi,
+      );
+      addTearDown(inspection.dispose);
+
+      await ws.db.clearAllBusinessData(isDemoMode: false);
+      await ws.media.clearAllMedia();
+      final livePhoto = await ws.media.savePhotoBytes(
+        Uint8List.fromList([9, 8, 7]), preferredName: 'live.jpg',
+      );
+      final changedFile = changedPart == 'database'
+          ? inspection.extractedDbFile
+          : File(p.join(inspection.stagingDir.path, 'media', backupPhoto));
+      await changedFile.writeAsBytes([0, 1, 2]);
+
+      await expectLater(
+        () => BackupService.restoreFromInspection(
+          inspection: inspection, targetDb: ws.db,
+          targetMedia: ws.media, tempRoot: ws.tempDir,
+        ),
+        throwsA(isA<BackupValidationException>()),
+      );
+      expect(await ws.db.getOrders(), isEmpty);
+      expect(await ws.media.resolvePhotoFile(livePhoto)!.readAsBytes(), [9, 8, 7]);
+      expect(ws.media.resolvePhotoFile(backupPhoto), isNull);
+    });
+  }
+
+  test('backup inspection rejects incomplete schema even with a valid checksum', () async {
+    final ws = await _BackupTestWorkspace.create();
+    addTearDown(ws.dispose);
+    await ws.db.seedDemoData(todayIso: '2026-05-01');
+    final originalOrderCount = (await ws.db.getOrders()).length;
+    final zip = await BackupService.createBackupZip(
+      db: ws.db, mediaStore: ws.media, outputDir: ws.exportDir,
+    );
+
+    final candidatePath = p.join(ws.sandbox.path, 'incomplete.db');
+    final candidate = await AppDatabase.openAtPath(candidatePath, factory: databaseFactoryFfi);
+    await candidate.rawDb.execute('DROP TABLE stock_movements');
+    await candidate.close();
+    final candidateBytes = await File(candidatePath).readAsBytes();
+
+    final original = ZipDecoder().decodeBytes(await zip.readAsBytes());
+    final modified = Archive();
+    for (final file in original) {
+      List<int> bytes = file.content as List<int>;
+      if (file.name == 'sweet_studio.db') {
+        bytes = candidateBytes;
+      } else if (file.name == 'manifest.json') {
+        final manifest = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
+        manifest['dbSha256'] = BackupService.sha256Hex(candidateBytes);
+        bytes = utf8.encode(jsonEncode(manifest));
+      }
+      modified.addFile(ArchiveFile(file.name, bytes.length, bytes));
+    }
+    final invalidZip = File(p.join(ws.exportDir.path, 'incomplete.zip'));
+    await invalidZip.writeAsBytes(ZipEncoder().encode(modified));
+
+    await expectLater(
+      () => BackupService.inspectBackupZip(
+        zipPath: invalidZip.path, tempRoot: ws.tempDir, dbFactory: databaseFactoryFfi,
+      ),
+      throwsA(isA<BackupValidationException>().having(
+        (e) => e.message, 'message', contains('stock_movements'),
+      )),
+    );
+    expect((await ws.db.getOrders()).length, originalOrderCount);
+  });
+
+  test('external database validation rejects a missing required table', () async {
+    final dir = await Directory.systemTemp.createTemp('ss_schema_test_');
+    addTearDown(() => dir.delete(recursive: true));
+    final path = p.join(dir.path, 'candidate.db');
+    final db = await AppDatabase.openAtPath(path, factory: databaseFactoryFfi);
+    await db.rawDb.execute('DROP TABLE stock_movements');
+    await db.close();
+
+    final issues = await AppDatabase.validateExternalDatabaseFile(
+      path, dbFactory: databaseFactoryFfi, expectedSchemaVersion: 1,
+    );
+    expect(issues, contains('Отсутствует обязательная таблица stock_movements'));
+  });
+
+  test('external database validation rejects mismatched schema version', () async {
+    final dir = await Directory.systemTemp.createTemp('ss_version_test_');
+    addTearDown(() => dir.delete(recursive: true));
+    final path = p.join(dir.path, 'candidate.db');
+    final db = await AppDatabase.openAtPath(path, factory: databaseFactoryFfi);
+    await db.rawDb.execute('PRAGMA user_version = 2');
+    await db.close();
+
+    final issues = await AppDatabase.validateExternalDatabaseFile(
+      path, dbFactory: databaseFactoryFfi, expectedSchemaVersion: 1,
+    );
+    expect(issues, anyElement(contains('не соответствует манифесту')));
+  });
 
   test('manifest rejects missing or unsafe media list', () {
     expect(() => BackupManifest.fromJson({}), throwsA(isA<BackupValidationException>()));

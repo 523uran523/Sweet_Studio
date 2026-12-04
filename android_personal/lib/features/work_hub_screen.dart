@@ -253,15 +253,24 @@ class _WorkHubScreenState extends State<WorkHubScreen> {
               Row(
                 children: [
                   Expanded(
-                    child: SegmentedButton<int>(
-                      segments: const [
-                        ButtonSegment(value: 0, label: Text('Список')),
-                        ButtonSegment(value: 1, label: Text('Канбан')),
-                        ButtonSegment(value: 2, label: Text('Календарь')),
-                      ],
-                      selected: {_viewMode},
-                      onSelectionChanged: (s) =>
-                          setState(() => _viewMode = s.first),
+                    child: InputDecorator(
+                      decoration: InputDecoration(isDense: true, contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12), enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(32), borderSide: BorderSide(color: Theme.of(context).colorScheme.outline)), focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(32), borderSide: BorderSide(color: Theme.of(context).colorScheme.primary))),
+                      child: DropdownButtonHideUnderline(
+                        child: DropdownButton<int>(
+                          borderRadius: BorderRadius.circular(24),
+                          isDense: true,
+                          value: _viewMode,
+                          isExpanded: true,
+                          items: const [
+                            DropdownMenuItem(value: 0, child: Text('Список')),
+                            DropdownMenuItem(value: 1, child: Text('Канбан')),
+                            DropdownMenuItem(value: 2, child: Text('Календарь')),
+                          ],
+                          onChanged: (value) {
+                            if (value != null) setState(() => _viewMode = value);
+                          },
+                        ),
+                      ),
                     ),
                   ),
                   const SizedBox(width: 8),
@@ -278,35 +287,43 @@ class _WorkHubScreenState extends State<WorkHubScreen> {
                   Expanded(
                     child: TextField(
                       decoration: const InputDecoration(
-                        hintText: 'Поиск по задачам и заказам...',
+                        hintText: 'Поиск...',
                         prefixIcon: Icon(Icons.search, size: 18),
                         isDense: true,
                       ),
                       onChanged: (v) => setState(() => _search = v),
                     ),
                   ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: Row(
-                  children: [
-                    for (final opt in [
-                      (0, 'Все (${all.length})'),
-                      (1, 'Сегодня'),
-                      (2, 'Просроченные'),
-                    ])
-                      Padding(
-                        padding: const EdgeInsets.only(right: 8),
-                        child: ChoiceChip(
-                          label: Text(opt.$2),
-                          selected: _filter == opt.$1,
-                          onSelected: (_) => setState(() => _filter = opt.$1),
+                  const SizedBox(width: 8),
+                  SizedBox(
+                    width: 116,
+                    child: PopupMenuButton<int>(
+                      clipBehavior: Clip.antiAlias,
+                      tooltip: 'Фильтр задач',
+                      initialValue: _filter,
+                      onSelected: (value) => setState(() => _filter = value),
+                      itemBuilder: (_) => [
+                        PopupMenuItem(value: 0, child: Text('Все (${all.length})')),
+                        const PopupMenuItem(value: 1, child: Text('Сегодня')),
+                        const PopupMenuItem(value: 2, child: Text('Просроченные')),
+                      ],
+                      child: Material(
+                        color: Theme.of(context).colorScheme.surface,
+                        shape: StadiumBorder(side: BorderSide(color: Theme.of(context).colorScheme.outline)),
+                        child: SizedBox(
+                          height: 48,
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 12),
+                            child: Row(children: [
+                              Expanded(child: Text(['Все', 'Сегодня', 'Просроченные'][_filter], maxLines: 1, overflow: TextOverflow.ellipsis)),
+                              const Icon(Icons.arrow_drop_down),
+                            ]),
+                          ),
                         ),
                       ),
-                  ],
-                ),
+                    ),
+                  ),
+                ],
               ),
             ],
           ),
@@ -358,7 +375,9 @@ class _WorkHubScreenState extends State<WorkHubScreen> {
             item.dueDate!.compareTo(today) < 0;
 
         return AtelierCard(
-          onTap: isOrder ? () => store.setTab(2) : () => _openTaskEditor(ctx, existing: item),
+          onTap: isOrder && item.sourceId != null
+              ? () => store.openOrder(item.sourceId!)
+              : () => _openTaskEditor(ctx, existing: item),
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [

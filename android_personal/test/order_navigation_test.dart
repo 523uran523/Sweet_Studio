@@ -1,0 +1,61 @@
+import 'dart:io';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:sweet_studio_personal/core/media_store.dart';
+import 'package:sweet_studio_personal/data/app_database.dart';
+import 'package:sweet_studio_personal/data/draft_storage.dart';
+import 'package:sweet_studio_personal/main.dart';
+import 'package:sweet_studio_personal/state/studio_store.dart';
+
+void main() {
+  sqfliteFfiInit();
+  testWidgets('order links open the requested card, including hidden work and deleted order', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    tester.view.physicalSize = const Size(412, 915);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final temp = (await tester.runAsync(() => Directory.systemTemp.createTemp('ss_order_link_')))!;
+    final db = (await tester.runAsync(() => AppDatabase.openAtPath(inMemoryDatabasePath, factory: databaseFactoryFfi)))!;
+    final store = StudioStore(db: db, mediaStore: MediaStore(temp), drafts: DraftStorage());
+    addTearDown(() async { store.dispose(); await db.close(); await temp.delete(recursive: true); });
+    await tester.runAsync(() async {
+      await store.loadAll();
+      await store.completeOnboarding(studioName: 'Тест', slogan: '', themeIndex: 0, withDemoData: true);
+    });
+    final order = store.orders.first;
+    await tester.pumpWidget(SweetStudioPersonalApp(store: store));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Работа').last);
+    await tester.pumpAndSettle();
+    final workTitle = '${order.orderNumber}: ${order.title} (${order.clientName})';
+    await tester.ensureVisible(find.text(workTitle));
+    await tester.tap(find.text(workTitle));
+    await tester.pumpAndSettle();
+    expect(find.descendant(of: find.byType(BottomSheet), matching: find.text('${order.orderNumber} · ${order.clientName}')), findsOneWidget);
+    expect(store.currentTabIndex, 2);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('Заказы'), findsWidgets);
+    await tester.runAsync(() => store.updateProfile(store.profile.copyWith(hiddenModules: ['work'])));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Поиск'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).last, order.orderNumber);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('${order.orderNumber} · ${order.clientName}').last);
+    await tester.pumpAndSettle();
+    expect(find.descendant(of: find.byType(BottomSheet), matching: find.text('${order.orderNumber} · ${order.clientName}')), findsOneWidget);
+    expect(store.currentTabIndex, 1);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    store.openOrder('missing-order');
+    await tester.pumpAndSettle();
+    expect(find.text('Заказ удалён.'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('Заказ удалён.'), findsNothing);
+  });
+}

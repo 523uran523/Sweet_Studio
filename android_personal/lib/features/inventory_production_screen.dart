@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+
 import '../core/money_format.dart';
 import '../core/units.dart';
 import '../data/models.dart';
@@ -27,6 +28,7 @@ class InventoryProductionScreen extends StatefulWidget {
 class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
   int _tab = 0; // 0 = Кладовая, 1 = Закупки, 2 = Производство
   InventoryKind? _kindFilter;
+  int _inventorySort = 0;
   String _search = '';
 
   Future<void> _openNewInventoryItem(BuildContext context) async {
@@ -59,10 +61,14 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
                         initialValue: kind,
                         decoration: const InputDecoration(labelText: 'Тип'),
                         items: InventoryKind.values
-                            .map((k) => DropdownMenuItem(
-                                  value: k,
-                                  child: Text(kInventoryKindLabelsRu[k] ?? k.name),
-                                ))
+                            .map(
+                              (k) => DropdownMenuItem(
+                                value: k,
+                                child: Text(
+                                  kInventoryKindLabelsRu[k] ?? k.name,
+                                ),
+                              ),
+                            )
                             .toList(),
                         onChanged: (v) {
                           if (v != null) setDlg(() => kind = v);
@@ -76,7 +82,9 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
                         initialValue: unit,
                         decoration: const InputDecoration(labelText: 'Ед.'),
                         items: kQtyUnits
-                            .map((u) => DropdownMenuItem(value: u, child: Text(u)))
+                            .map(
+                              (u) => DropdownMenuItem(value: u, child: Text(u)),
+                            )
                             .toList(),
                         onChanged: (v) {
                           if (v != null) setDlg(() => unit = v);
@@ -92,7 +100,9 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
                       child: TextField(
                         controller: minCtrl,
                         keyboardType: TextInputType.number,
-                        decoration: const InputDecoration(labelText: 'Мин. остаток'),
+                        decoration: const InputDecoration(
+                          labelText: 'Мин. остаток',
+                        ),
                       ),
                     ),
                     const SizedBox(width: 8),
@@ -100,7 +110,9 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
                       child: TextField(
                         controller: costCtrl,
                         keyboardType: TextInputType.number,
-                        decoration: InputDecoration(labelText: 'Цена за $unit, ₽'),
+                        decoration: InputDecoration(
+                          labelText: 'Цена за $unit, ₽',
+                        ),
                       ),
                     ),
                   ],
@@ -108,7 +120,9 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
                 const SizedBox(height: 8),
                 TextField(
                   controller: densityCtrl,
-                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
                   decoration: const InputDecoration(
                     labelText: 'Плотность г/мл (для перевода г↔мл)',
                     hintText: 'Например, 1.03 для молока',
@@ -126,7 +140,8 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
               onPressed: () async {
                 if (nameCtrl.text.trim().isEmpty) return;
                 final density = double.tryParse(
-                    densityCtrl.text.trim().replaceAll(',', '.'));
+                  densityCtrl.text.trim().replaceAll(',', '.'),
+                );
                 await store.saveInventoryItem(
                   InventoryItem(
                     id: newId('inv'),
@@ -150,19 +165,17 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
     );
   }
 
-  Future<void> _openItemDetails(
-    BuildContext context,
-    String itemId,
-  ) async {
+  Future<void> _openItemDetails(BuildContext context, String itemId) async {
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
       builder: (ctx) => Consumer<StudioStore>(
         builder: (ctx, store, _) {
-          final item = store.inventoryItems
-              .cast<InventoryItem?>()
-              .firstWhere((e) => e!.id == itemId, orElse: () => null);
+          final item = store.inventoryItems.cast<InventoryItem?>().firstWhere(
+            (e) => e!.id == itemId,
+            orElse: () => null,
+          );
           if (item == null) return const SizedBox.shrink();
           final p = store.palette;
           final curr = store.profile.currencySymbol;
@@ -181,9 +194,7 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
                 children: [
                   Text(
                     item.name,
-                    style: Theme.of(ctx)
-                        .textTheme
-                        .titleMedium
+                    style: Theme.of(ctx).textTheme.titleMedium
                         ?.copyWith(fontWeight: FontWeight.w700),
                   ),
                   Text(
@@ -196,7 +207,8 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
                     runSpacing: 8,
                     children: [
                       FilledButton.icon(
-                        onPressed: () => _showReceiptLotDialog(ctx, store, item),
+                        onPressed: () =>
+                            _showReceiptLotDialog(ctx, store, item),
                         icon: const Icon(Icons.add_box_outlined, size: 18),
                         label: const Text('Приход партии'),
                       ),
@@ -214,7 +226,10 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
                   ),
                   const SizedBox(height: 8),
                   if (lots.isEmpty)
-                    Text('Активных партий нет.', style: TextStyle(color: p.textMuted))
+                    Text(
+                      'Активных партий нет.',
+                      style: TextStyle(color: p.textMuted),
+                    )
                   else
                     for (final lot in lots) ...[
                       AtelierCard(
@@ -227,16 +242,23 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
                                 children: [
                                   Text(
                                     '${lot.lotCode} · ${formatQty(lot.remainingQty, lot.unit)}',
-                                    style: const TextStyle(fontWeight: FontWeight.w700),
+                                    style: const TextStyle(
+                                      fontWeight: FontWeight.w700,
+                                    ),
                                   ),
                                   Text(
-                                    lot.expiresAt != null && lot.expiresAt!.isNotEmpty
+                                    lot.expiresAt != null &&
+                                            lot.expiresAt!.isNotEmpty
                                         ? 'Годен до ${lot.expiresAt}'
                                         : 'Без срока годности',
                                     style: TextStyle(
                                       fontSize: 12,
-                                      color: (lot.expiresAt != null &&
-                                              lot.expiresAt!.compareTo(todayIsoDate()) < 0)
+                                      color:
+                                          (lot.expiresAt != null &&
+                                              lot.expiresAt!.compareTo(
+                                                    todayIsoDate(),
+                                                  ) <
+                                                  0)
                                           ? p.danger
                                           : p.textMuted,
                                     ),
@@ -245,7 +267,8 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
                               ),
                             ),
                             TextButton(
-                              onPressed: () => _showWriteOffDialog(ctx, store, lot),
+                              onPressed: () =>
+                                  _showWriteOffDialog(ctx, store, lot),
                               child: const Text('Списать'),
                             ),
                           ],
@@ -302,7 +325,9 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
                     child: TextField(
                       controller: qtyCtrl,
                       keyboardType: TextInputType.number,
-                      decoration: const InputDecoration(labelText: 'Количество'),
+                      decoration: const InputDecoration(
+                        labelText: 'Количество',
+                      ),
                     ),
                   ),
                   const SizedBox(width: 8),
@@ -311,7 +336,9 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
                     child: DropdownButtonFormField<String>(
                       initialValue: unit,
                       items: kQtyUnits
-                          .map((u) => DropdownMenuItem(value: u, child: Text(u)))
+                          .map(
+                            (u) => DropdownMenuItem(value: u, child: Text(u)),
+                          )
                           .toList(),
                       onChanged: (v) => setDlg(() => unit = v ?? unit),
                     ),
@@ -322,7 +349,9 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
               TextField(
                 controller: costCtrl,
                 keyboardType: TextInputType.number,
-                decoration: const InputDecoration(labelText: 'Общая стоимость, ₽'),
+                decoration: const InputDecoration(
+                  labelText: 'Общая стоимость, ₽',
+                ),
               ),
               const SizedBox(height: 8),
               OutlinedButton.icon(
@@ -352,7 +381,8 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
                 try {
                   await store.addStockLotReceipt(
                     itemId: item.id,
-                    qty: double.tryParse(qtyCtrl.text.replaceAll(',', '.')) ?? 0,
+                    qty:
+                        double.tryParse(qtyCtrl.text.replaceAll(',', '.')) ?? 0,
                     unit: unit,
                     totalCostCents: parseRubToCents(costCtrl.text),
                     expiresAt: expiresAt,
@@ -390,7 +420,9 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
               TextField(
                 controller: qtyCtrl,
                 keyboardType: TextInputType.number,
-                decoration: InputDecoration(labelText: 'Количество (${lot.unit})'),
+                decoration: InputDecoration(
+                  labelText: 'Количество (${lot.unit})',
+                ),
               ),
               const SizedBox(height: 8),
               TextField(
@@ -415,7 +447,8 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
                 try {
                   await store.writeOffStockLot(
                     lotId: lot.id,
-                    qty: double.tryParse(qtyCtrl.text.replaceAll(',', '.')) ?? 0,
+                    qty:
+                        double.tryParse(qtyCtrl.text.replaceAll(',', '.')) ?? 0,
                     reason: reasonCtrl.text,
                     markExpired: markExpired,
                   );
@@ -438,7 +471,9 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
     InventoryItem item,
   ) async {
     final qtyCtrl = TextEditingController(text: item.qtyOnHand.toString());
-    final reasonCtrl = TextEditingController(text: 'Фактическая инвентаризация');
+    final reasonCtrl = TextEditingController(
+      text: 'Фактическая инвентаризация',
+    );
     await showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -449,8 +484,9 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
             TextField(
               controller: qtyCtrl,
               keyboardType: TextInputType.number,
-              decoration:
-                  InputDecoration(labelText: 'Фактический остаток (${item.unit})'),
+              decoration: InputDecoration(
+                labelText: 'Фактический остаток (${item.unit})',
+              ),
             ),
             const SizedBox(height: 8),
             TextField(
@@ -492,10 +528,13 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
           ? store.suppliers.first.name
           : 'Кондитерский маркет',
     );
-    String? itemId =
-        store.inventoryItems.isNotEmpty ? store.inventoryItems.first.id : null;
+    String? itemId = store.inventoryItems.isNotEmpty
+        ? store.inventoryItems.first.id
+        : null;
     final itemNameCtrl = TextEditingController(
-      text: store.inventoryItems.isNotEmpty ? store.inventoryItems.first.name : '',
+      text: store.inventoryItems.isNotEmpty
+          ? store.inventoryItems.first.name
+          : '',
     );
     final qtyCtrl = TextEditingController(text: '1000');
     var unit = store.inventoryItems.isNotEmpty
@@ -521,20 +560,26 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
                 if (store.inventoryItems.isNotEmpty)
                   DropdownButtonFormField<String>(
                     initialValue: itemId,
-                    decoration: const InputDecoration(labelText: 'Позиция кладовой'),
+                    decoration: const InputDecoration(
+                      labelText: 'Позиция кладовой',
+                    ),
                     items: [
-                      const DropdownMenuItem(value: null, child: Text('Новая позиция')),
-                      ...store.inventoryItems.map((i) => DropdownMenuItem(
-                            value: i.id,
-                            child: Text(i.name),
-                          )),
+                      const DropdownMenuItem(
+                        value: null,
+                        child: Text('Новая позиция'),
+                      ),
+                      ...store.inventoryItems.map(
+                        (i) =>
+                            DropdownMenuItem(value: i.id, child: Text(i.name)),
+                      ),
                     ],
                     onChanged: (v) {
                       setDlg(() {
                         itemId = v;
                         if (v != null) {
-                          final inv =
-                              store.inventoryItems.firstWhere((e) => e.id == v);
+                          final inv = store.inventoryItems.firstWhere(
+                            (e) => e.id == v,
+                          );
                           itemNameCtrl.text = inv.name;
                           unit = inv.unit;
                         }
@@ -544,7 +589,9 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
                 const SizedBox(height: 8),
                 TextField(
                   controller: itemNameCtrl,
-                  decoration: const InputDecoration(labelText: 'Название товара *'),
+                  decoration: const InputDecoration(
+                    labelText: 'Название товара *',
+                  ),
                 ),
                 const SizedBox(height: 8),
                 Row(
@@ -562,7 +609,9 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
                       child: DropdownButtonFormField<String>(
                         initialValue: kQtyUnits.contains(unit) ? unit : 'г',
                         items: kQtyUnits
-                            .map((u) => DropdownMenuItem(value: u, child: Text(u)))
+                            .map(
+                              (u) => DropdownMenuItem(value: u, child: Text(u)),
+                            )
                             .toList(),
                         onChanged: (v) => setDlg(() => unit = v ?? unit),
                       ),
@@ -576,7 +625,9 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
                       child: TextField(
                         controller: priceCtrl,
                         keyboardType: TextInputType.number,
-                        decoration: const InputDecoration(labelText: 'Сумма товара, ₽'),
+                        decoration: const InputDecoration(
+                          labelText: 'Сумма товара, ₽',
+                        ),
                       ),
                     ),
                     const SizedBox(width: 8),
@@ -584,7 +635,9 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
                       child: TextField(
                         controller: deliveryCtrl,
                         keyboardType: TextInputType.number,
-                        decoration: const InputDecoration(labelText: 'Доставка, ₽'),
+                        decoration: const InputDecoration(
+                          labelText: 'Доставка, ₽',
+                        ),
                       ),
                     ),
                   ],
@@ -606,7 +659,8 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
                     supplierName: supCtrl.text.trim(),
                     itemId: itemId,
                     itemName: itemNameCtrl.text.trim(),
-                    qty: double.tryParse(qtyCtrl.text.replaceAll(',', '.')) ?? 0,
+                    qty:
+                        double.tryParse(qtyCtrl.text.replaceAll(',', '.')) ?? 0,
                     unit: unit,
                     priceCents: parseRubToCents(priceCtrl.text),
                     deliveryCents: parseRubToCents(deliveryCtrl.text),
@@ -656,7 +710,10 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
                   initialValue: accountId,
                   decoration: const InputDecoration(labelText: 'Счёт оплаты'),
                   items: store.accounts
-                      .map((a) => DropdownMenuItem(value: a.id, child: Text(a.name)))
+                      .map(
+                        (a) =>
+                            DropdownMenuItem(value: a.id, child: Text(a.name)),
+                      )
                       .toList(),
                   onChanged: (v) => setDlg(() => accountId = v ?? accountId),
                 ),
@@ -695,10 +752,12 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
       return;
     }
     var recipeId = store.recipes.first.id;
-    final plannedCtrl =
-        TextEditingController(text: store.recipes.first.yieldGrams.round().toString());
-    final actualCtrl =
-        TextEditingController(text: store.recipes.first.yieldGrams.round().toString());
+    final plannedCtrl = TextEditingController(
+      text: store.recipes.first.yieldGrams.round().toString(),
+    );
+    final actualCtrl = TextEditingController(
+      text: store.recipes.first.yieldGrams.round().toString(),
+    );
     String expiresAt = addDaysIso(todayIsoDate(), 3);
 
     await showDialog<void>(
@@ -714,7 +773,10 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
                   initialValue: recipeId,
                   decoration: const InputDecoration(labelText: 'Рецепт'),
                   items: store.recipes
-                      .map((r) => DropdownMenuItem(value: r.id, child: Text(r.title)))
+                      .map(
+                        (r) =>
+                            DropdownMenuItem(value: r.id, child: Text(r.title)),
+                      )
                       .toList(),
                   onChanged: (v) {
                     if (v == null) return;
@@ -730,13 +792,17 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
                 TextField(
                   controller: plannedCtrl,
                   keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(labelText: 'План закладки, г'),
+                  decoration: const InputDecoration(
+                    labelText: 'План закладки, г',
+                  ),
                 ),
                 const SizedBox(height: 8),
                 TextField(
                   controller: actualCtrl,
                   keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(labelText: 'Фактический выход, г'),
+                  decoration: const InputDecoration(
+                    labelText: 'Фактический выход, г',
+                  ),
                 ),
                 const SizedBox(height: 8),
                 OutlinedButton.icon(
@@ -765,16 +831,25 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
             FilledButton(
               onPressed: () async {
                 try {
-                  final planned = double.tryParse(plannedCtrl.text.replaceAll(',', '.')) ?? 0;
-                  final actual = double.tryParse(actualCtrl.text.replaceAll(',', '.')) ?? 0;
+                  final planned =
+                      double.tryParse(plannedCtrl.text.replaceAll(',', '.')) ??
+                      0;
+                  final actual =
+                      double.tryParse(actualCtrl.text.replaceAll(',', '.')) ??
+                      0;
                   if (!actual.isFinite || actual <= 0) {
-                    throw StateError('Фактический выход должен быть больше нуля.');
+                    throw StateError(
+                      'Фактический выход должен быть больше нуля.',
+                    );
                   }
                   final preview = await store.previewProductionRun(
-                    recipeId: recipeId, plannedGrams: planned,
+                    recipeId: recipeId,
+                    plannedGrams: planned,
                   );
                   if (!ctx.mounted) return;
-                  final shortage = preview.any((p) => p.availableQty + 1e-6 < p.requiredQty);
+                  final shortage = preview.any(
+                    (p) => p.availableQty + 1e-6 < p.requiredQty,
+                  );
                   final confirmed = await showDialog<bool>(
                     context: ctx,
                     builder: (dialogCtx) => AlertDialog(
@@ -784,28 +859,52 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
                           mainAxisSize: MainAxisSize.min,
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            const Text('Оценка по текущим остаткам. При проведении остатки проверяются повторно.'),
+                            const Text(
+                              'Оценка по текущим остаткам. При проведении остатки проверяются повторно.',
+                            ),
                             for (final need in preview) ...[
                               const SizedBox(height: 12),
-                              Text('${need.item.name}: нужно ${formatQty(need.requiredQty, need.item.unit)}, доступно ${formatQty(need.availableQty, need.item.unit)}',
-                                  style: const TextStyle(fontWeight: FontWeight.bold)),
+                              Text(
+                                '${need.item.name}: нужно ${formatQty(need.requiredQty, need.item.unit)}, доступно ${formatQty(need.availableQty, need.item.unit)}',
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
                               if (need.availableQty + 1e-6 < need.requiredQty)
-                                Text('Не хватает ${formatQty(need.requiredQty - need.availableQty, need.item.unit)}',
-                                    style: TextStyle(color: Theme.of(dialogCtx).colorScheme.error)),
+                                Text(
+                                  'Не хватает ${formatQty(need.requiredQty - need.availableQty, need.item.unit)}',
+                                  style: TextStyle(
+                                    color: Theme.of(dialogCtx)
+                                        .colorScheme
+                                        .error,
+                                  ),
+                                ),
                               if (need.expiredCount > 0)
-                                Text('Просроченных партий исключено: ${need.expiredCount}'),
+                                Text(
+                                  'Просроченных партий исключено: ${need.expiredCount}',
+                                ),
                               for (final allocation in need.allocations)
-                                Text('${allocation.lot.lotCode}: ${formatQty(allocation.qty, need.item.unit)} — ${formatMoneyCents(allocation.costCents, currencySymbol: store.profile.currencySymbol)}'),
+                                Text(
+                                  '${allocation.lot.lotCode}: ${formatQty(allocation.qty, need.item.unit)} — ${formatMoneyCents(allocation.costCents, currencySymbol: store.profile.currencySymbol)}',
+                                ),
                             ],
                             const SizedBox(height: 12),
-                            Text('${shortage ? 'Стоимость доступного сырья (неполная)' : 'Оценка сырья'}: ${formatMoneyCents(preview.fold<int>(0, (sum, p) => sum + p.costCents), currencySymbol: store.profile.currencySymbol)}'),
+                            Text(
+                              '${shortage ? 'Стоимость доступного сырья (неполная)' : 'Оценка сырья'}: ${formatMoneyCents(preview.fold<int>(0, (sum, p) => sum + p.costCents), currencySymbol: store.profile.currencySymbol)}',
+                            ),
                           ],
                         ),
                       ),
                       actions: [
-                        TextButton(onPressed: () => Navigator.pop(dialogCtx, false), child: const Text('Назад')),
+                        TextButton(
+                          onPressed: () => Navigator.pop(dialogCtx, false),
+                          child: const Text('Назад'),
+                        ),
                         if (!shortage)
-                          FilledButton(onPressed: () => Navigator.pop(dialogCtx, true), child: const Text('Подтвердить выпуск')),
+                          FilledButton(
+                            onPressed: () => Navigator.pop(dialogCtx, true),
+                            child: const Text('Подтвердить выпуск'),
+                          ),
                       ],
                     ),
                   );
@@ -819,7 +918,9 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
                   if (ctx.mounted) {
                     Navigator.pop(ctx);
                     showAtelierMessage(
-                        context, 'Выпуск проведён: сырьё списано, партия оприходована.');
+                      context,
+                      'Выпуск проведён: сырьё списано, партия оприходована.',
+                    );
                   }
                 } catch (e) {
                   if (ctx.mounted) showAtelierMessage(ctx, '$e', isError: true);
@@ -891,8 +992,8 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
     final Color color = sign == '+'
         ? p.success
         : sign == '−'
-            ? p.danger
-            : p.textMuted;
+        ? p.danger
+        : p.textMuted;
     final label = _movementKindLabels[movement.kind] ?? movement.kind.name;
     final qtyPrefix = sign.isEmpty ? '' : '$sign ';
     final qty = '$qtyPrefix${formatQty(movement.qty, movement.unit)}';
@@ -991,19 +1092,57 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
               Row(
                 children: [
                   Expanded(
-                    child: SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
-                      child: SegmentedButton<int>(
-                        segments: const [
-                          ButtonSegment(value: 0, label: Text('Кладовая')),
-                          ButtonSegment(value: 1, label: Text('Закупки')),
-                          ButtonSegment(value: 2, label: Text('Выпуск')),
-                        ],
-                        selected: {_tab},
-                        onSelectionChanged: (s) => setState(() => _tab = s.first),
+                    child: InputDecorator(
+                      decoration: InputDecoration(isDense: true, contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12), enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(32), borderSide: BorderSide(color: p.border)), focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(32), borderSide: BorderSide(color: p.primary))),
+                      child: DropdownButtonHideUnderline(
+                        child: DropdownButton<int>(
+                          borderRadius: BorderRadius.circular(24),
+                          isDense: true,
+                          value: _tab,
+                          isExpanded: true,
+                          items: const [
+                            DropdownMenuItem(
+                              value: 0,
+                              child: Text(
+                                'Кладовая',
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                            DropdownMenuItem(
+                              value: 1,
+                              child: Text(
+                                'Закупки',
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                            DropdownMenuItem(
+                              value: 2,
+                              child: Text(
+                                'Выпуск',
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                          ],
+                          onChanged: (value) {
+                            if (value != null) setState(() => _tab = value);
+                          },
+                        ),
                       ),
                     ),
                   ),
+                  if (_tab == 0)
+                    IconButton(
+                      tooltip: 'Правила списания',
+                      icon: const Icon(Icons.info_outline),
+                      onPressed: () => showDialog<void>(
+                        context: context,
+                        builder: (dialogContext) => AlertDialog(
+                          title: const Text('Правила списания'),
+                          content: const Text('Сначала расходуются партии с ближайшим сроком годности. Просроченные партии и отрицательные остатки не используются.'),
+                          actions: [TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('Понятно'))],
+                        ),
+                      ),
+                    ),
                   const SizedBox(width: 8),
                   IconButton.filled(
                     onPressed: () {
@@ -1021,38 +1160,75 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
               ),
               if (_tab == 0) ...[
                 const SizedBox(height: 8),
-                TextField(
-                  decoration: const InputDecoration(
-                    hintText: 'Поиск по кладовой...',
-                    prefixIcon: Icon(Icons.search, size: 18),
-                    isDense: true,
-                  ),
-                  onChanged: (v) => setState(() => _search = v),
-                ),
-                const SizedBox(height: 8),
-                SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: Row(
-                    children: [
-                      Padding(
-                        padding: const EdgeInsets.only(right: 6),
-                        child: ChoiceChip(
-                          label: const Text('Все'),
-                          selected: _kindFilter == null,
-                          onSelected: (_) => setState(() => _kindFilter = null),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        decoration: const InputDecoration(
+                          hintText: 'Поиск...',
+                          prefixIcon: Icon(Icons.search, size: 18),
+                          isDense: true,
                         ),
+                        onChanged: (v) => setState(() => _search = v),
                       ),
-                      for (final k in InventoryKind.values)
-                        Padding(
-                          padding: const EdgeInsets.only(right: 6),
-                          child: ChoiceChip(
-                            label: Text(kInventoryKindLabelsRu[k] ?? k.name),
-                            selected: _kindFilter == k,
-                            onSelected: (_) => setState(() => _kindFilter = k),
+                    ),
+                    const SizedBox(width: 8),
+                    SizedBox(
+                      width: 135,
+                      child: InputDecorator(
+                        decoration: InputDecoration(isDense: true, contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12), enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(32), borderSide: BorderSide(color: p.border)), focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(32), borderSide: BorderSide(color: p.primary))),
+                        child: DropdownButtonHideUnderline(
+                          child: DropdownButton<int>(
+                          borderRadius: BorderRadius.circular(24),
+                          isDense: true,
+                            value: _kindFilter?.index ?? -1,
+                            isExpanded: true,
+                            items: [
+                              const DropdownMenuItem(
+                                value: -1,
+                                child: Text(
+                                  'Все',
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                              for (final kind in InventoryKind.values)
+                                DropdownMenuItem(
+                                  value: kind.index,
+                                  child: Text(
+                                    kInventoryKindLabelsRu[kind] ?? kind.name,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                            ],
+                            onChanged: (value) {
+                              if (value != null) {
+                                setState(
+                                  () => _kindFilter = value == -1
+                                      ? null
+                                      : InventoryKind.values[value],
+                                );
+                              }
+                            },
                           ),
                         ),
-                    ],
-                  ),
+                      ),
+                    ),
+                    PopupMenuButton<int>(
+                      tooltip: 'Сортировка кладовой',
+                      clipBehavior: Clip.antiAlias,
+                      initialValue: _inventorySort,
+                      onSelected: (value) => setState(() => _inventorySort = value),
+                      itemBuilder: (_) => const [
+                        PopupMenuItem(value: 0, child: Text('Без сортировки')),
+                        PopupMenuItem(value: 1, child: Text('Срок: сначала ближайший')),
+                        PopupMenuItem(value: 2, child: Text('Срок: сначала дальний')),
+                        PopupMenuItem(value: 3, child: Text('Цена: по возрастанию')),
+                        PopupMenuItem(value: 4, child: Text('Цена: по убыванию')),
+                        PopupMenuItem(value: 5, child: Text('По категории')),
+                      ],
+                      icon: const Icon(Icons.sort),
+                    ),
+                  ],
                 ),
               ],
             ],
@@ -1062,8 +1238,8 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
           child: _tab == 0
               ? _buildInventoryTab(context, store, p, curr)
               : _tab == 1
-                  ? _buildPurchasesTab(context, store, p, curr)
-                  : _buildProductionTab(context, store, p, curr),
+              ? _buildPurchasesTab(context, store, p, curr)
+              : _buildProductionTab(context, store, p, curr),
         ),
       ],
     );
@@ -1081,32 +1257,46 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
       if (q.isNotEmpty && !it.name.toLowerCase().contains(q)) return false;
       return true;
     }).toList();
+    final nearestExpiry = <String, String>{};
+    for (final lot in store.stockLots) {
+      final date = lot.expiresAt;
+      if (lot.status != StockLotStatus.active || lot.remainingQty <= 0 ||
+          date == null || DateTime.tryParse(date) == null) {
+        continue;
+      }
+      final current = nearestExpiry[lot.itemId];
+      if (current == null || date.compareTo(current) < 0) nearestExpiry[lot.itemId] = date;
+    }
+    if (_inventorySort != 0) {
+      filtered.sort((a, b) {
+        var result = 0;
+        if (_inventorySort == 1 || _inventorySort == 2) {
+          final left = nearestExpiry[a.id];
+          final right = nearestExpiry[b.id];
+          if (left == null || right == null) {
+            result = left == right ? 0 : (left == null ? 1 : -1);
+          } else {
+            result = left.compareTo(right) * (_inventorySort == 1 ? 1 : -1);
+          }
+        } else if (_inventorySort == 3 || _inventorySort == 4) {
+          result = a.avgCostCents.compareTo(b.avgCostCents) * (_inventorySort == 3 ? 1 : -1);
+        } else {
+          final left = (a.category?.trim().isNotEmpty == true ? a.category! : kInventoryKindLabelsRu[a.kind] ?? '').toLowerCase();
+          final right = (b.category?.trim().isNotEmpty == true ? b.category! : kInventoryKindLabelsRu[b.kind] ?? '').toLowerCase();
+          result = left.compareTo(right);
+        }
+        return result != 0 ? result : a.name.toLowerCase().compareTo(b.name.toLowerCase());
+      });
+    }
 
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 96),
       children: [
-        AtelierCard(
-          color: p.surfaceAlt,
-          padding: const EdgeInsets.all(10),
-          child: Row(
-            children: [
-              Icon(Icons.verified_user_outlined, size: 18, color: p.primary),
-              const SizedBox(width: 8),
-              const Expanded(
-                child: Text(
-                  'Правило FEFO: списание идёт строго с ближайших по сроку годности активных партий; просрочка и отрицательные остатки блокируются.',
-                  style: TextStyle(fontSize: 12),
-                ),
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 10),
         if (filtered.isEmpty)
           EmptyAtelierState(
             icon: Icons.inventory_2_outlined,
             title: 'В кладовой пока пусто',
-            description: 'Добавьте ингредиенты, упаковку или оформите закупку.',
+            description: '',
             actionLabel: 'Добавить позицию',
             onAction: () => _openNewInventoryItem(context),
           )
@@ -1129,6 +1319,10 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
                           '${kInventoryKindLabelsRu[it.kind]} · ср. ${formatMoneyCents(it.avgCostCents, currencySymbol: curr)}/${it.unit}',
                           style: TextStyle(fontSize: 12, color: p.textMuted),
                         ),
+                        if ((_inventorySort == 1 || _inventorySort == 2) && nearestExpiry[it.id] != null)
+                          Text('Годен до: ${nearestExpiry[it.id]}', style: TextStyle(fontSize: 12, color: p.textMuted)),
+                        if (_inventorySort == 5 && it.category?.trim().isNotEmpty == true)
+                          Text('Категория: ${it.category}', style: TextStyle(fontSize: 12, color: p.textMuted)),
                       ],
                     ),
                   ),
@@ -1197,8 +1391,7 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
           EmptyAtelierState(
             icon: Icons.local_shipping_outlined,
             title: 'Закупок пока нет',
-            description:
-                'Планируйте закупки у поставщиков и оприходуйте партии на склад в 1 действие без задвоения расхода.',
+            description: 'Планируйте закупки у поставщиков и оприходуйте партии на склад в 1 действие без задвоения расхода.',
             actionLabel: 'Новая закупка',
             onAction: () => _openNewPurchaseDialog(context),
           ),
@@ -1258,8 +1451,7 @@ class _InventoryProductionScreenState extends State<InventoryProductionScreen> {
           EmptyAtelierState(
             icon: Icons.bakery_dining_outlined,
             title: 'Производственных выпусков нет',
-            description:
-                'Проведите выпуск полуфабриката или готового изделия: сырьё спишется по FEFO, а готовая партия появится в кладовой.',
+            description: 'Проведите выпуск полуфабриката или готового изделия: сырьё спишется по FEFO, а готовая партия появится в кладовой.',
             actionLabel: 'Провести выпуск',
             onAction: () => _openProductionDialog(context),
           ),

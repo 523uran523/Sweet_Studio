@@ -144,6 +144,59 @@ class BackupService {
   static const int currentFormatVersion = 1;
   static const String appVersion = '1.0.0+1';
 
+  // The current ZIP implementation holds archive contents in memory. Reject
+  // excessive input before decoding rather than risking an out-of-memory kill.
+  static const int maxZipBytes = 128 * 1024 * 1024;
+  static const int maxEntryBytes = 128 * 1024 * 1024;
+  static const int maxExtractedBytes = 256 * 1024 * 1024;
+  static const int maxManifestBytes = 1024 * 1024;
+  static const int maxZipEntries = 10000;
+
+  static void _validateZipDirectory(List<int> bytes) {
+    final directory = ZipDirectory();
+    try {
+      directory.read(InputMemoryStream(bytes), verify: true);
+    } catch (_) {
+      throw BackupValidationException('Не удалось прочитать структуру ZIP-архива.');
+    }
+    if (directory.filePosition < 0 || directory.fileHeaders.length > maxZipEntries) {
+      throw BackupValidationException('Некорректная структура ZIP или слишком много файлов.');
+    }
+
+    final names = <String>{};
+    var totalSize = 0;
+    for (final header in directory.fileHeaders) {
+      final name = header.filename;
+      final unixMode = header.externalFileAttributes >> 16;
+      final unixType = unixMode & 0xf000;
+      final isDirectory = name == 'media/' &&
+          (unixType == 0 || unixType == 0x4000);
+      final isManifest = name == 'manifest.json';
+      final isDb = RegExp(r'^[a-zA-Z0-9_-][a-zA-Z0-9._-]*\.db$').hasMatch(name);
+      final isMedia = RegExp(r'^media/[a-zA-Z0-9._-]+$').hasMatch(name) &&
+          name != 'media/.' && name != 'media/..';
+      // Only names the application can produce or refer to are accepted.
+      // Case folding also prevents collisions on case-insensitive filesystems.
+      if (!(isDirectory || isManifest || isDb || isMedia) ||
+          (unixType != 0 && unixType != 0x8000 && !isDirectory) ||
+          !names.add(name.toLowerCase()) ||
+          (header.generalPurposeBitFlag & 1) != 0) {
+        throw BackupValidationException('Недопустимое или повторяющееся имя в ZIP: $name');
+      }
+      final size = header.uncompressedSize;
+      if (size < 0 || size > maxEntryBytes ||
+          (isManifest && size > maxManifestBytes) ||
+          (isDirectory && size != 0)) {
+        throw BackupValidationException('Файл $name в копии слишком велик или повреждён.');
+      }
+      totalSize += size;
+      if (totalSize > maxExtractedBytes) {
+        throw BackupValidationException('Резервная копия слишком велика для восстановления.');
+      }
+    }
+  }
+
+
   static String sha256Hex(List<int> bytes) => sha256.convert(bytes).toString();
 
   static Future<File> createBackupZip({
@@ -156,10 +209,17 @@ class BackupService {
     }
 
     final counts = await db.getRecordCounts();
-    final dbBytes = await db.exportDatabaseBytes();
+    final dbBytes = await db.exportDatabaseBytes(maxBytes: maxEntryBytes);
     final dbHash = sha256Hex(dbBytes);
+    if (dbBytes.length > maxEntryBytes) {
+      throw BackupValidationException('База слишком велика для резервной копии (более 128 МБ).');
+    }
+    var totalBytes = dbBytes.length;
 
     final mediaFiles = await mediaStore.listMediaFilenames();
+    if (mediaFiles.length + 2 > maxZipEntries) {
+      throw BackupValidationException('Слишком много файлов для резервной копии.');
+    }
     final mediaChecksums = <String, String>{};
     final archive = Archive();
 
@@ -172,7 +232,15 @@ class BackupService {
       if (f == null || !await f.exists()) {
         throw BackupValidationException('Не удалось прочитать фотографию $filename; копия не создана.');
       }
+      final photoSize = await f.length();
+      if (photoSize > maxEntryBytes || totalBytes + photoSize > maxExtractedBytes) {
+        throw BackupValidationException('Фотографии слишком велики для резервной копии.');
+      }
       final bytes = await f.readAsBytes();
+      if (bytes.length > maxEntryBytes || totalBytes + bytes.length > maxExtractedBytes) {
+        throw BackupValidationException('Фотографии слишком велики для резервной копии.');
+      }
+      totalBytes += bytes.length;
       final rel = 'media/$filename';
       mediaChecksums[rel] = sha256Hex(bytes);
       archive.addFile(ArchiveFile(rel, bytes.length, bytes));
@@ -198,6 +266,10 @@ class BackupService {
     );
 
     final zipBytes = ZipEncoder().encode(archive);
+    if (zipBytes.length > maxZipBytes) {
+      throw BackupValidationException('Копия больше допустимого размера ZIP (128 МБ).');
+    }
+    _validateZipDirectory(zipBytes);
     final stamp = todayIsoDate();
     final outFile = File(
       p.join(outputDir.path, 'sweet_studio_backup_${stamp}_${DateTime.now().microsecondsSinceEpoch}.zip'),
@@ -217,20 +289,25 @@ class BackupService {
       throw BackupValidationException('Файл резервной копии не найден.');
     }
 
+    if (await zipFile.length() > maxZipBytes) {
+      throw BackupValidationException('ZIP больше допустимого размера (128 МБ).');
+    }
     final bytes = await zipFile.readAsBytes();
+    if (bytes.length > maxZipBytes) {
+      throw BackupValidationException('ZIP больше допустимого размера (128 МБ).');
+    }
+    _validateZipDirectory(bytes);
     Archive archive;
     try {
-      archive = ZipDecoder().decodeBytes(bytes);
+      archive = ZipDecoder().decodeBytes(bytes, verify: true);
     } catch (_) {
       throw BackupValidationException(
         'Архив повреждён или не является ZIP-файлом.',
       );
     }
 
-    final staging = Directory(
-      p.join(tempRoot.path, newId('backup_stage')),
-    );
-    await staging.create(recursive: true);
+    await tempRoot.create(recursive: true);
+    final staging = await tempRoot.createTemp('backup_stage_');
 
     try {
       for (final file in archive) {
@@ -313,6 +390,7 @@ class BackupService {
       final integrityErrors = await AppDatabase.validateExternalDatabaseFile(
         extractedDb.path,
         dbFactory: dbFactory,
+        expectedSchemaVersion: manifest.schemaVersion,
       );
       if (integrityErrors.isNotEmpty) {
         throw BackupValidationException(
@@ -376,6 +454,11 @@ class BackupService {
 
       // Stage the complete incoming state durably before mutating live data.
       final incomingDbBytes = await inspection.extractedDbFile.readAsBytes();
+      if (sha256Hex(incomingDbBytes) != inspection.manifest.dbSha256) {
+        throw BackupValidationException(
+          'База в копии изменилась после проверки. Выберите копию заново.',
+        );
+      }
       await incomingDbFile.writeAsBytes(incomingDbBytes, flush: true);
 
       await incomingMediaDir.create(recursive: true);
@@ -391,8 +474,14 @@ class BackupService {
           );
         }
         final filename = p.basename(rel);
+        final bytes = await srcFile.readAsBytes();
+        if (sha256Hex(bytes) != inspection.manifest.mediaChecksums[rel]) {
+          throw BackupValidationException(
+            'Фотография $rel изменилась после проверки. Выберите копию заново.',
+          );
+        }
         final staged = File(p.join(incomingMediaDir.path, filename));
-        await staged.writeAsBytes(await srcFile.readAsBytes(), flush: true);
+        await staged.writeAsBytes(bytes, flush: true);
         incomingMedia[filename] = staged;
       }
 

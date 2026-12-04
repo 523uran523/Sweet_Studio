@@ -1,12 +1,16 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../core/money_format.dart';
 import '../core/orders_core.dart';
+import '../core/pack_variant_core.dart';
 import '../core/pdf_exporter.dart';
 import '../data/draft_storage.dart';
 import '../data/models.dart';
 import '../state/studio_store.dart';
 import '../ui/atelier_widgets.dart';
+import '../ui/damaged_draft_dialog.dart';
 
 class OrdersClientsScreen extends StatefulWidget {
   const OrdersClientsScreen({super.key});
@@ -19,12 +23,99 @@ class _OrdersClientsScreenState extends State<OrdersClientsScreen> {
   int _tab = 0; // 0 = Заказы, 1 = Клиенты
   int _orderFilter = 0; // 0 = Все, 1 = Активные, 2 = Готовые, 3 = Завершённые
   String _search = '';
+  final Set<String> _depositPaymentAttempts = <String>{};
+  bool _orderOpeningScheduled = false;
 
   Future<void> _openOrderEditor(BuildContext context, {Order? existing}) async {
     final store = context.read<StudioStore>();
     Map<String, dynamic>? savedDraft;
+    String? originalDraftRaw;
     if (existing == null) {
-      savedDraft = await store.drafts.loadJson(DraftStorage.orderDraftKey);
+      Future<bool> discardDamagedDraft(String original) async {
+        if (!context.mounted || !await confirmDiscardDamagedDraft(context, label: 'заказа')) return false;
+        try {
+          if (!await store.drafts.clearIfUnchanged(DraftStorage.orderDraftKey, original)) {
+            if (context.mounted) showAtelierMessage(context, 'Черновик изменился. Он не был удалён.', isError: true);
+            return false;
+          }
+          return true;
+        } catch (_) {
+          if (context.mounted) {
+            showAtelierMessage(context, 'Не удалось удалить черновик заказа. Он сохранён.', isError: true);
+          }
+          return false;
+        }
+      }
+
+      try {
+        final contents = await store.drafts.loadContents(DraftStorage.orderDraftKey);
+        savedDraft = contents?.json;
+        originalDraftRaw = contents?.raw;
+      } on FormatException catch (error) {
+        final original = error.source;
+        if (original is! String || !await discardDamagedDraft(original)) return;
+      } catch (_) {
+        if (context.mounted) showAtelierMessage(context, 'Не удалось открыть черновик заказа.', isError: true);
+        return;
+      }
+      if (savedDraft != null) {
+        try {
+          for (final key in ['clientId', 'clientName', 'orderNumber', 'dueDate',
+              'deliveryAddress', 'wishes', 'allergens', 'editorOrderId']) {
+            if (savedDraft[key] != null && savedDraft[key] is! String) {
+              throw const FormatException('Некорректное поле черновика');
+            }
+          }
+          final discount = savedDraft['discountCents'];
+          if (discount != null && (discount is! num || !discount.isFinite)) {
+            throw const FormatException('Некорректная скидка');
+          }
+          final draftItems = savedDraft['items'];
+          if (draftItems != null) {
+            if (draftItems is! List || draftItems.any((e) => e is! Map<String, dynamic>)) {
+              throw const FormatException('Некорректные позиции');
+            }
+            for (final item in draftItems) {
+              try {
+                OrderItem.fromJson(item as Map<String, dynamic>);
+              } catch (_) {
+                throw const FormatException('Некорректная позиция');
+              }
+            }
+          }
+        } on FormatException {
+          if (originalDraftRaw == null || !await discardDamagedDraft(originalDraftRaw)) return;
+          savedDraft = null;
+        }
+      }
+      if (savedDraft != null) {
+        try {
+          final id = savedDraft['editorOrderId'] as String?;
+          if (id != null && (await store.db.getOrders()).any((order) => order.id == id)) {
+            if (!context.mounted) return;
+            final discard = await showDialog<bool>(
+              context: context,
+              builder: (dialogContext) => AlertDialog(
+                title: const Text('Заказ уже сохранён'),
+                content: const Text('Черновик относится к существующему заказу. Сначала проверьте его в списке: в черновике могут остаться изменения. Удалить черновик и начать новый заказ?'),
+                actions: [
+                  TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('Отмена')),
+                  TextButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('Удалить черновик')),
+                ],
+              ),
+            );
+            if (discard != true) return;
+            if (originalDraftRaw == null || !await store.drafts.clearIfUnchanged(DraftStorage.orderDraftKey, originalDraftRaw)) {
+              if (context.mounted) showAtelierMessage(context, 'Черновик изменился. Он не был удалён.', isError: true);
+              return;
+            }
+            savedDraft = null;
+          }
+        } catch (_) {
+          if (context.mounted) showAtelierMessage(context, 'Не удалось проверить черновик заказа.', isError: true);
+          return;
+        }
+      }
     }
 
     String clientId = existing?.clientId ??
@@ -57,6 +148,8 @@ class _OrdersClientsScreenState extends State<OrdersClientsScreen> {
           ((savedDraft?['discountCents'] as num?)?.toInt() ?? 0)),
     );
     var status = existing?.status ?? OrderStatus.confirmed;
+    final editorOrderId = existing?.id ?? (savedDraft?['editorOrderId'] as String?) ?? newId('ord');
+    var savingOrder = false;
 
     List<OrderItem> items = existing != null
         ? List<OrderItem>.from(getOrderItemsNormalized(existing))
@@ -82,9 +175,8 @@ class _OrdersClientsScreenState extends State<OrdersClientsScreen> {
       );
     }
 
-    void persistDraft() {
-      if (existing != null) return;
-      store.drafts.saveJson(DraftStorage.orderDraftKey, {
+    Map<String, dynamic> draftData() => {
+        'editorOrderId': editorOrderId,
         'clientId': clientId,
         'clientName': clientNameCtrl.text,
         'orderNumber': orderNumberCtrl.text,
@@ -94,7 +186,15 @@ class _OrdersClientsScreenState extends State<OrdersClientsScreen> {
         'allergens': allergensCtrl.text,
         'discountCents': parseRubToCents(discountCtrl.text),
         'items': items.map((e) => e.toJson()).toList(),
-      });
+      };
+
+    void persistDraft() {
+      if (existing != null || savingOrder) return;
+      unawaited(store.drafts.saveJson(DraftStorage.orderDraftKey, draftData()).catchError((Object _) {
+        if (context.mounted) {
+          showAtelierMessage(context, 'Не удалось сохранить черновик заказа.', isError: true);
+        }
+      }));
     }
 
     if (!context.mounted) return;
@@ -116,7 +216,9 @@ class _OrdersClientsScreenState extends State<OrdersClientsScreen> {
               16,
               MediaQuery.of(ctx).viewInsets.bottom + 16,
             ),
-            child: SingleChildScrollView(
+            child: AbsorbPointer(
+              absorbing: savingOrder,
+              child: SingleChildScrollView(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
@@ -191,12 +293,13 @@ class _OrdersClientsScreenState extends State<OrdersClientsScreen> {
                       initialValue:
                           store.clients.any((c) => c.id == clientId) ? clientId : '',
                       decoration: const InputDecoration(labelText: 'Клиент из базы'),
+                      isExpanded: true,
                       items: [
                         const DropdownMenuItem(
-                            value: '', child: Text('Указать вручную')),
+                            value: '', child: Text('Указать вручную', overflow: TextOverflow.ellipsis)),
                         ...store.clients.map((c) => DropdownMenuItem(
                               value: c.id,
-                              child: Text(c.name),
+                              child: Text(c.name, overflow: TextOverflow.ellipsis),
                             )),
                       ],
                       onChanged: (v) {
@@ -227,13 +330,13 @@ class _OrdersClientsScreenState extends State<OrdersClientsScreen> {
                     onChanged: (_) => persistDraft(),
                   ),
                   const SizedBox(height: 12),
-                  Row(
+                  Wrap(
+                    alignment: WrapAlignment.spaceBetween,
+                    crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
-                      const Expanded(
-                        child: Text(
-                          'Позиции заказа',
-                          style: TextStyle(fontWeight: FontWeight.w700),
-                        ),
+                      const Text(
+                        'Позиции заказа',
+                        style: TextStyle(fontWeight: FontWeight.w700),
                       ),
                       TextButton.icon(
                         onPressed: () {
@@ -265,6 +368,7 @@ class _OrdersClientsScreenState extends State<OrdersClientsScreen> {
                       key: ValueKey(items[idx].id),
                       item: items[idx],
                       recipes: store.recipes,
+                      inventory: store.inventoryItems,
                       currency: store.profile.currencySymbol,
                       onChanged: (next) {
                         setModalState(() => items[idx] = next);
@@ -294,11 +398,13 @@ class _OrdersClientsScreenState extends State<OrdersClientsScreen> {
                       Expanded(
                         child: DropdownButtonFormField<OrderStatus>(
                           initialValue: status,
+                          isExpanded: true,
                           decoration: const InputDecoration(labelText: 'Статус'),
                           items: OrderStatus.values
                               .map((s) => DropdownMenuItem(
                                     value: s,
-                                    child: Text(kOrderStatusLabelsRu[s] ?? s.name),
+                                    child: Text(kOrderStatusLabelsRu[s] ?? s.name,
+                                        maxLines: 1, overflow: TextOverflow.ellipsis),
                                   ))
                               .toList(),
                           onChanged: (v) {
@@ -330,43 +436,24 @@ class _OrdersClientsScreenState extends State<OrdersClientsScreen> {
                   AtelierCard(
                     color: store.palette.surfaceAlt,
                     child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            Text('Вес / объём: ${totals.totalWeightGrams.round()} г'),
-                            Text(
-                              'Себест.: ${formatMoneyCents(totals.baseCostCents, currencySymbol: store.profile.currencySymbol)}',
-                            ),
-                          ],
+                        Text('Вес / объём: ${totals.totalWeightGrams.round()} г'),
+                        Text(
+                          'Себест.: ${formatMoneyCents(totals.baseCostCents, currencySymbol: store.profile.currencySymbol)}',
                         ),
                         const SizedBox(height: 4),
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            const Text(
-                              'Итого по заказу:',
-                              style: TextStyle(fontWeight: FontWeight.w700),
-                            ),
-                            Text(
-                              formatMoneyCents(
-                                finalPrice,
-                                currencySymbol: store.profile.currencySymbol,
-                              ),
-                              style: TextStyle(
-                                fontWeight: FontWeight.w700,
-                                fontSize: 16,
-                                color: store.palette.primary,
-                              ),
-                            ),
-                          ],
+                        const Text('Итого по заказу:', style: TextStyle(fontWeight: FontWeight.w700)),
+                        Text(
+                          formatMoneyCents(finalPrice, currencySymbol: store.profile.currencySymbol),
+                          style: TextStyle(fontWeight: FontWeight.w700, fontSize: 16, color: store.palette.primary),
                         ),
                       ],
                     ),
                   ),
                   const SizedBox(height: 14),
                   FilledButton(
-                    onPressed: () async {
+                    onPressed: savingOrder ? null : () async {
                       if (clientNameCtrl.text.trim().isEmpty || items.isEmpty) {
                         showAtelierMessage(
                           ctx,
@@ -375,18 +462,50 @@ class _OrdersClientsScreenState extends State<OrdersClientsScreen> {
                         );
                         return;
                       }
-                      final summaryTitle = buildOrderSummaryTitle(items);
+                      final existingItemIds = existing == null
+                          ? const <String>{}
+                          : getOrderItemsNormalized(existing)
+                              .map((e) => e.id)
+                              .toSet();
+                      late final List<OrderItem> savedItems;
+                      try {
+                        savedItems = ensureOrderItemSnapshots(
+                          items: items,
+                          recipes: store.recipes,
+                          existingItemIds: existingItemIds,
+                          isNewOrder: existing == null,
+                        );
+                      } on StateError catch (error) {
+                        showAtelierMessage(ctx, error.message, isError: true);
+                        return;
+                      }
+                      FocusScope.of(ctx).unfocus();
+                      setModalState(() => savingOrder = true);
+                      if (existing == null) {
+                        try {
+                          // Persist the stable ID before committing, so a failed clear
+                          // cannot turn the same draft into a second order.
+                          await store.drafts.saveJson(DraftStorage.orderDraftKey, draftData());
+                        } catch (_) {
+                          if (ctx.mounted) {
+                            setModalState(() => savingOrder = false);
+                            showAtelierMessage(ctx, 'Не удалось защитить черновик. Заказ не сохранён.', isError: true);
+                          }
+                          return;
+                        }
+                      }
+                      final summaryTitle = buildOrderSummaryTitle(savedItems);
                       final ord = Order(
-                        id: existing?.id ?? newId('ord'),
+                        id: editorOrderId,
                         orderNumber: orderNumberCtrl.text.trim().isEmpty
                             ? '№${store.orders.length + 101}'
                             : orderNumberCtrl.text.trim(),
                         title: summaryTitle,
                         clientId: clientId.isNotEmpty ? clientId : null,
                         clientName: clientNameCtrl.text.trim(),
-                        items: items,
-                        recipeId: items.first.recipeId,
-                        recipeTitle: items.first.recipeTitle,
+                        items: savedItems,
+                        recipeId: savedItems.first.recipeId,
+                        recipeTitle: savedItems.first.recipeTitle,
                         weightGrams: totals.totalWeightGrams,
                         priceCents: finalPrice,
                         costCents: totals.baseCostCents,
@@ -403,15 +522,30 @@ class _OrdersClientsScreenState extends State<OrdersClientsScreen> {
                         createdAt: existing?.createdAt ??
                             DateTime.now().toIso8601String(),
                       );
-                      await store.saveOrder(ord);
+                      try {
+                        await store.saveOrder(ord);
+                      } catch (_) {
+                        if (ctx.mounted) {
+                          if (existing != null) setModalState(() => savingOrder = false);
+                          showAtelierMessage(ctx, 'Результат сохранения неизвестен. Закройте форму и проверьте список заказов; черновик сохранён.', isError: true);
+                        }
+                        return;
+                      }
                       if (existing == null) {
-                        await store.drafts.clearKey(DraftStorage.orderDraftKey);
+                        try {
+                          await store.drafts.clearKey(DraftStorage.orderDraftKey);
+                        } catch (_) {
+                          if (ctx.mounted) {
+                            showAtelierMessage(ctx, 'Заказ сохранён, но черновик не удалось очистить.', isError: true);
+                          }
+                        }
                       }
                       if (ctx.mounted) Navigator.pop(ctx);
                     },
                     child: Text(existing == null ? 'Сохранить заказ' : 'Обновить заказ'),
                   ),
                 ],
+              ),
               ),
             ),
           );
@@ -439,6 +573,12 @@ class _OrdersClientsScreenState extends State<OrdersClientsScreen> {
           final p = store.palette;
           final curr = store.profile.currencySymbol;
           final items = getOrderItemsNormalized(order);
+          final hasLegacyItems =
+              items.any((it) => it.recipeSnapshot == null && !it.hasCorruptRecipeSnapshot);
+          final hasCorruptItems = items.any((it) => it.hasCorruptRecipeSnapshot);
+          final hasCorruptPackaging =
+              items.any((it) => it.hasCorruptPackagingLines);
+          final stockWriteOffBlocked = hasCorruptItems || hasCorruptPackaging;
           final client = order.clientId != null
               ? store.clients
                   .cast<Client?>()
@@ -463,10 +603,10 @@ class _OrdersClientsScreenState extends State<OrdersClientsScreen> {
                         ),
                       ),
                       IconButton(
-                        tooltip: order.stockDeducted || store.moneyTransactions.any((tx) => tx.orderId == order.id)
+                        tooltip: order.stockDeducted || order.paidCents > 0 || store.moneyTransactions.any((tx) => tx.orderId == order.id)
                             ? 'Редактирование недоступно после списания или оплаты'
                             : 'Редактировать',
-                        onPressed: order.stockDeducted || store.moneyTransactions.any((tx) => tx.orderId == order.id) ? null : () {
+                        onPressed: order.stockDeducted || order.paidCents > 0 || store.moneyTransactions.any((tx) => tx.orderId == order.id) ? null : () {
                           Navigator.pop(ctx);
                           _openOrderEditor(context, existing: order);
                         },
@@ -498,10 +638,55 @@ class _OrdersClientsScreenState extends State<OrdersClientsScreen> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        const Text(
-                          'Состав заказа (цены зафиксированы на момент заказа)',
-                          style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
+                        Row(
+                          children: [
+                            const Expanded(
+                              child: Text(
+                                'Состав заказа',
+                                style: TextStyle(
+                                    fontWeight: FontWeight.w700, fontSize: 13),
+                              ),
+                            ),
+                            IconButton(
+                              tooltip: 'О составе заказа',
+                              icon: Icon(Icons.info_outline, size: 18, color: p.secondary),
+                              onPressed: () => showDialog<void>(
+                                context: ctx,
+                                builder: (dialogContext) => AlertDialog(
+                                  title: const Text('Состав заказа'),
+                                  content: const Text('Цены зафиксированы на момент создания заказа.'),
+                                  actions: [
+                                    TextButton(
+                                      onPressed: () => Navigator.pop(dialogContext),
+                                      child: const Text('Понятно'),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
+                        if (hasLegacyItems) ...[
+                          const SizedBox(height: 4),
+                          Text(
+                            'Есть позиции без снимка состава: для них при списании будет использован текущий рецепт.',
+                            style: TextStyle(fontSize: 11, color: p.warning),
+                          ),
+                        ],
+                        if (hasCorruptItems) ...[
+                          const SizedBox(height: 4),
+                          Text(
+                            'Снимок состава повреждён. Списание заблокировано; восстановите заказ из исправной копии.',
+                            style: TextStyle(fontSize: 11, color: p.warning),
+                          ),
+                        ],
+                        if (hasCorruptPackaging) ...[
+                          const SizedBox(height: 4),
+                          Text(
+                            'Снимок упаковки повреждён. Списание заблокировано; восстановите заказ из исправной копии.',
+                            style: TextStyle(fontSize: 11, color: p.warning),
+                          ),
+                        ],
                         const SizedBox(height: 8),
                         for (final it in items)
                           Padding(
@@ -510,7 +695,8 @@ class _OrdersClientsScreenState extends State<OrdersClientsScreen> {
                               children: [
                                 Expanded(
                                   child: Text(
-                                    '${it.recipeTitle} × ${it.qty} (${(it.weightGrams * it.qty).round()} г)',
+                                    '${it.recipeTitle} × ${it.qty} (${(it.weightGrams * it.qty).round()} г)'
+                                    '${it.hasCorruptRecipeSnapshot ? ' · снимок повреждён' : it.recipeSnapshot != null ? ' · снимок v${it.recipeSnapshot!.version}' : ' · текущий рецепт'}',
                                     style: const TextStyle(fontSize: 13),
                                   ),
                                 ),
@@ -562,46 +748,22 @@ class _OrdersClientsScreenState extends State<OrdersClientsScreen> {
                   Wrap(
                     spacing: 8,
                     runSpacing: 8,
+                    crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
                       FilledButton.icon(
                         onPressed: () => _showOrderPaymentDialog(ctx, store, order),
                         icon: const Icon(Icons.payments_outlined, size: 18),
                         label: const Text('Принять оплату'),
                       ),
-                      if (client != null && client.depositCents > 0 && order.balanceDueCents > 0)
-                        OutlinedButton.icon(
-                          onPressed: () async {
-                            try {
-                              await store.payOrderWithDeposit(orderId: order.id);
-                              if (ctx.mounted) {
-                                showAtelierMessage(ctx, 'Оплата зачтена с депозита клиента.');
-                              }
-                            } catch (e) {
-                              if (ctx.mounted) {
-                                showAtelierMessage(ctx, '$e', isError: true);
-                              }
-                            }
-                          },
-                          icon: const Icon(Icons.savings_outlined, size: 18),
-                          label: Text(
-                            'С депозита (${formatMoneyCents(client.depositCents, currencySymbol: curr)})',
-                          ),
-                        ),
-                      if (order.paidCents > 0)
-                        OutlinedButton.icon(
-                          onPressed: () => _showOrderRefundDialog(ctx, store, order),
-                          icon: const Icon(Icons.undo, size: 18),
-                          label: const Text('Возврат'),
-                        ),
                       OutlinedButton.icon(
-                        onPressed: order.stockDeducted
+                        onPressed: (order.stockDeducted || stockWriteOffBlocked)
                             ? null
                             : () async {
                                 final confirmed = await showDialog<bool>(
                                   context: ctx,
                                   builder: (dialogContext) => AlertDialog(
                                     title: const Text('Списать ингредиенты?'),
-                                    content: const Text('Списание использует текущий состав рецептов. Если рецепт изменился после создания заказа, расход может отличаться от первоначального. Проверьте рецепты и остатки перед продолжением.'),
+                                    content: const Text('Списание идёт по снимку состава, сохранённому при создании заказа, включая вложенные рецепты. Для старых позиций без снимка используется текущий рецепт — проверьте остатки перед продолжением.'),
                                     actions: [
                                       TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('Отмена')),
                                       FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('Списать')),
@@ -625,41 +787,155 @@ class _OrdersClientsScreenState extends State<OrdersClientsScreen> {
                         label: Text(
                           order.stockDeducted
                               ? 'Сырьё списано'
-                              : 'Списать по FEFO',
+                              : stockWriteOffBlocked
+                                  ? 'Списание заблокировано'
+                                  : 'Списать по FEFO',
                         ),
                       ),
+                      if (order.stockDeducted)
+                        OutlinedButton.icon(
+                          onPressed: () async {
+                            final confirmed = await showDialog<bool>(
+                              context: ctx,
+                              builder: (dialogContext) => AlertDialog(
+                                title: const Text('Вернуть сырьё на склад?'),
+                                content: const Text(
+                                  'Все точные движения списания по заказу будут восстановлены на склад. '
+                                  'Для старых заказов без сохранённых связей операция недоступна.',
+                                ),
+                                actions: [
+                                  TextButton(
+                                    onPressed: () =>
+                                        Navigator.pop(dialogContext, false),
+                                    child: const Text('Отмена'),
+                                  ),
+                                  FilledButton(
+                                    onPressed: () =>
+                                        Navigator.pop(dialogContext, true),
+                                    child: const Text('Вернуть'),
+                                  ),
+                                ],
+                              ),
+                            );
+                            if (confirmed != true || !ctx.mounted) return;
+                            try {
+                              await store.reverseOrderStockFefo(order.id);
+                              if (ctx.mounted) {
+                                showAtelierMessage(
+                                    ctx, 'Сырьё возвращено на склад.');
+                              }
+                            } catch (e) {
+                              if (ctx.mounted) {
+                                showAtelierMessage(ctx, '$e', isError: true);
+                              }
+                            }
+                          },
+                          icon: const Icon(Icons.undo, size: 18),
+                          label: const Text('Вернуть на склад'),
+                        ),
+                      if ((client != null &&
+                              client.depositCents > 0 &&
+                              order.balanceDueCents > 0) ||
+                          order.paidCents > 0)
+                        MenuAnchor(
+                          builder: (menuCtx, controller, _) =>
+                              OutlinedButton.icon(
+                            onPressed: () => controller.isOpen
+                                ? controller.close()
+                                : controller.open(),
+                            icon: const Icon(Icons.more_horiz, size: 18),
+                            label: const Text('Ещё'),
+                          ),
+                          menuChildren: [
+                            if (client != null &&
+                                client.depositCents > 0 &&
+                                order.balanceDueCents > 0)
+                              MenuItemButton(
+                                leadingIcon: const Icon(
+                                    Icons.savings_outlined,
+                                    size: 18),
+                                onPressed: () async {
+                                  if (!_depositPaymentAttempts.add(order.id)) {
+                                    return;
+                                  }
+                                  try {
+                                    await store.payOrderWithDeposit(
+                                        orderId: order.id);
+                                    _depositPaymentAttempts.remove(order.id);
+                                    if (ctx.mounted) {
+                                      showAtelierMessage(ctx,
+                                          'Оплата зачтена с депозита клиента.');
+                                    }
+                                  } catch (e) {
+                                    if (ctx.mounted) {
+                                      showAtelierMessage(
+                                          ctx,
+                                          'Результат операции неизвестен. Проверьте историю и остаток депозита: $e',
+                                          isError: true);
+                                    }
+                                  }
+                                },
+                                child: Text(
+                                  'С депозита (${formatMoneyCents(client.depositCents, currencySymbol: curr)})',
+                                ),
+                              ),
+                            if (order.paidCents > 0)
+                              MenuItemButton(
+                                leadingIcon:
+                                    const Icon(Icons.undo, size: 18),
+                                onPressed: () =>
+                                    _showOrderRefundDialog(ctx, store, order),
+                                child: const Text('Возврат'),
+                              ),
+                          ],
+                        ),
                     ],
                   ),
                   const SizedBox(height: 12),
-                  SectionHeader(title: 'Документы PDF (A4, кириллица)'),
-                  const SizedBox(height: 8),
-                  Row(
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
                     children: [
-                      Expanded(
-                        child: OutlinedButton.icon(
-                          onPressed: () => _exportAndSharePdf(
-                            ctx,
-                            store,
-                            order,
-                            client,
-                            PdfDocKind.invoice,
+                      Tooltip(
+                        message: 'PDF A4, кириллица',
+                        child: MenuAnchor(
+                          builder: (menuCtx, controller, _) =>
+                              OutlinedButton.icon(
+                            onPressed: () => controller.isOpen
+                                ? controller.close()
+                                : controller.open(),
+                            icon: const Icon(Icons.description_outlined,
+                                size: 18),
+                            label: const Text('Документы'),
                           ),
-                          icon: const Icon(Icons.picture_as_pdf_outlined, size: 18),
-                          label: const Text('Счёт-смета PDF'),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: OutlinedButton.icon(
-                          onPressed: () => _exportAndSharePdf(
-                            ctx,
-                            store,
-                            order,
-                            client,
-                            PdfDocKind.act,
-                          ),
-                          icon: const Icon(Icons.assignment_turned_in_outlined, size: 18),
-                          label: const Text('Акт PDF'),
+                          menuChildren: [
+                            MenuItemButton(
+                              leadingIcon: const Icon(
+                                  Icons.picture_as_pdf_outlined,
+                                  size: 18),
+                              onPressed: () => _exportAndSharePdf(
+                                ctx,
+                                store,
+                                order,
+                                client,
+                                PdfDocKind.invoice,
+                              ),
+                              child: const Text('Счёт-смета PDF'),
+                            ),
+                            MenuItemButton(
+                              leadingIcon: const Icon(
+                                  Icons.assignment_turned_in_outlined,
+                                  size: 18),
+                              onPressed: () => _exportAndSharePdf(
+                                ctx,
+                                store,
+                                order,
+                                client,
+                                PdfDocKind.act,
+                              ),
+                              child: const Text('Акт PDF'),
+                            ),
+                          ],
                         ),
                       ),
                     ],
@@ -738,11 +1014,16 @@ class _OrdersClientsScreenState extends State<OrdersClientsScreen> {
         order.balanceDueCents > 0 ? order.balanceDueCents : order.priceCents;
     final amountCtrl = TextEditingController(text: centsToRubInput(defaultAmt));
     var accountId = store.accounts.isNotEmpty ? store.accounts.first.id : '';
+    var attempted = false;
+    var inFlight = false;
 
     await showDialog<void>(
       context: context,
+      barrierDismissible: false,
       builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDlg) => AlertDialog(
+        builder: (ctx, setDlg) => PopScope(
+          canPop: !inFlight,
+          child: AlertDialog(
           title: const Text('Принять оплату'),
           content: Column(
             mainAxisSize: MainAxisSize.min,
@@ -765,25 +1046,34 @@ class _OrdersClientsScreenState extends State<OrdersClientsScreen> {
           ),
           actions: [
             TextButton(
-              onPressed: () => Navigator.pop(ctx),
+              onPressed: inFlight ? null : () => Navigator.pop(ctx),
               child: const Text('Отмена'),
             ),
             FilledButton(
-              onPressed: () async {
+              onPressed: attempted ? null : () async {
+                if (attempted) return;
+                setDlg(() { attempted = true; inFlight = true; });
                 try {
                   await store.recordOrderPayment(
                     orderId: order.id,
                     accountId: accountId,
                     amountCents: parseRubToCents(amountCtrl.text),
                   );
-                  if (ctx.mounted) Navigator.pop(ctx);
+                  if (ctx.mounted) {
+                    setDlg(() => inFlight = false);
+                    Navigator.pop(ctx);
+                  }
                 } catch (e) {
-                  if (ctx.mounted) showAtelierMessage(ctx, '$e', isError: true);
+                  if (ctx.mounted) {
+                    setDlg(() => inFlight = false);
+                    showAtelierMessage(ctx, 'Результат операции неизвестен. Закройте окно и проверьте историю: $e', isError: true);
+                  }
                 }
               },
               child: const Text('Провести'),
             ),
           ],
+          ),
         ),
       ),
     );
@@ -798,11 +1088,16 @@ class _OrdersClientsScreenState extends State<OrdersClientsScreen> {
         TextEditingController(text: centsToRubInput(order.paidCents));
     final reasonCtrl = TextEditingController();
     var accountId = store.accounts.isNotEmpty ? store.accounts.first.id : '';
+    var attempted = false;
+    var inFlight = false;
 
     await showDialog<void>(
       context: context,
+      barrierDismissible: false,
       builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDlg) => AlertDialog(
+        builder: (ctx, setDlg) => PopScope(
+          canPop: !inFlight,
+          child: AlertDialog(
           title: const Text('Возврат клиенту'),
           content: Column(
             mainAxisSize: MainAxisSize.min,
@@ -830,11 +1125,13 @@ class _OrdersClientsScreenState extends State<OrdersClientsScreen> {
           ),
           actions: [
             TextButton(
-              onPressed: () => Navigator.pop(ctx),
+              onPressed: inFlight ? null : () => Navigator.pop(ctx),
               child: const Text('Отмена'),
             ),
             FilledButton(
-              onPressed: () async {
+              onPressed: attempted ? null : () async {
+                if (attempted) return;
+                setDlg(() { attempted = true; inFlight = true; });
                 try {
                   await store.refundOrderPayment(
                     orderId: order.id,
@@ -842,14 +1139,21 @@ class _OrdersClientsScreenState extends State<OrdersClientsScreen> {
                     amountCents: parseRubToCents(amountCtrl.text),
                     reason: reasonCtrl.text,
                   );
-                  if (ctx.mounted) Navigator.pop(ctx);
+                  if (ctx.mounted) {
+                    setDlg(() => inFlight = false);
+                    Navigator.pop(ctx);
+                  }
                 } catch (e) {
-                  if (ctx.mounted) showAtelierMessage(ctx, '$e', isError: true);
+                  if (ctx.mounted) {
+                    setDlg(() => inFlight = false);
+                    showAtelierMessage(ctx, 'Результат операции неизвестен. Закройте окно и проверьте историю: $e', isError: true);
+                  }
                 }
               },
               child: const Text('Вернуть'),
             ),
           ],
+          ),
         ),
       ),
     );
@@ -945,9 +1249,15 @@ class _OrdersClientsScreenState extends State<OrdersClientsScreen> {
   ) async {
     final amountCtrl = TextEditingController(text: '1000');
     var accountId = store.accounts.isNotEmpty ? store.accounts.first.id : '';
+    var attempted = false;
+    var inFlight = false;
     await showDialog<void>(
       context: context,
-      builder: (ctx) => AlertDialog(
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => PopScope(
+          canPop: !inFlight,
+          child: AlertDialog(
         title: Text('Пополнить депозит: ${client.name}'),
         content: Column(
           mainAxisSize: MainAxisSize.min,
@@ -970,25 +1280,35 @@ class _OrdersClientsScreenState extends State<OrdersClientsScreen> {
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(ctx),
+            onPressed: inFlight ? null : () => Navigator.pop(ctx),
             child: const Text('Отмена'),
           ),
           FilledButton(
-            onPressed: () async {
+            onPressed: attempted ? null : () async {
+                if (attempted) return;
+                setDlg(() { attempted = true; inFlight = true; });
               try {
                 await store.topUpClientDeposit(
                   clientId: client.id,
                   accountId: accountId,
                   amountCents: parseRubToCents(amountCtrl.text),
                 );
-                if (ctx.mounted) Navigator.pop(ctx);
+                if (ctx.mounted) {
+                  setDlg(() => inFlight = false);
+                  Navigator.pop(ctx);
+                }
               } catch (e) {
-                if (ctx.mounted) showAtelierMessage(ctx, '$e', isError: true);
+                if (ctx.mounted) {
+                    setDlg(() => inFlight = false);
+                    showAtelierMessage(ctx, 'Результат операции неизвестен. Закройте окно и проверьте историю: $e', isError: true);
+                  }
               }
             },
             child: const Text('Пополнить'),
           ),
         ],
+          ),
+        ),
       ),
     );
   }
@@ -996,6 +1316,17 @@ class _OrdersClientsScreenState extends State<OrdersClientsScreen> {
   @override
   Widget build(BuildContext context) {
     final store = context.watch<StudioStore>();
+    if (store.hasPendingOrder && !_orderOpeningScheduled) {
+      _orderOpeningScheduled = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _orderOpeningScheduled = false;
+        if (!mounted) return;
+        final id = store.takePendingOrder();
+        if (id == null) return;
+        setState(() => _tab = 0);
+        _openOrderDetails(context, id);
+      });
+    }
     final p = store.palette;
     final curr = store.profile.currencySymbol;
     final q = _search.trim().toLowerCase();
@@ -1035,41 +1366,52 @@ class _OrdersClientsScreenState extends State<OrdersClientsScreen> {
                 ],
               ),
               const SizedBox(height: 8),
-              TextField(
-                decoration: InputDecoration(
-                  hintText: _tab == 0
-                      ? 'Поиск по номеру, клиенту или составу...'
-                      : 'Поиск клиента по имени или телефону...',
-                  prefixIcon: const Icon(Icons.search, size: 18),
-                  isDense: true,
-                ),
-                onChanged: (v) => setState(() => _search = v),
-              ),
-              if (_tab == 0) ...[
-                const SizedBox(height: 8),
-                SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: Row(
-                    children: [
-                      for (final opt in [
-                        (0, 'Все'),
-                        (1, 'Активные'),
-                        (2, 'Готовые'),
-                        (3, 'Закрытые'),
-                      ])
-                        Padding(
-                          padding: const EdgeInsets.only(right: 8),
-                          child: ChoiceChip(
-                            label: Text(opt.$2),
-                            selected: _orderFilter == opt.$1,
-                            onSelected: (_) =>
-                                setState(() => _orderFilter = opt.$1),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      decoration: const InputDecoration(
+                        hintText: 'Поиск...',
+                        prefixIcon: Icon(Icons.search, size: 18),
+                        isDense: true,
+                      ),
+                      onChanged: (v) => setState(() => _search = v),
+                    ),
+                  ),
+                  if (_tab == 0) ...[
+                    const SizedBox(width: 8),
+                    SizedBox(
+                      width: 116,
+                      child: PopupMenuButton<int>(
+                      clipBehavior: Clip.antiAlias,
+                        tooltip: 'Фильтр заказов',
+                        initialValue: _orderFilter,
+                        onSelected: (value) => setState(() => _orderFilter = value),
+                        itemBuilder: (_) => const [
+                          PopupMenuItem(value: 0, child: Text('Все')),
+                          PopupMenuItem(value: 1, child: Text('Активные')),
+                          PopupMenuItem(value: 2, child: Text('Готовые')),
+                          PopupMenuItem(value: 3, child: Text('Закрытые')),
+                        ],
+                        child: Material(
+                          color: Theme.of(context).colorScheme.surface,
+                          shape: StadiumBorder(side: BorderSide(color: Theme.of(context).colorScheme.outline)),
+                          child: SizedBox(
+                            height: 48,
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 12),
+                              child: Row(children: [
+                                Expanded(child: Text(['Все', 'Активные', 'Готовые', 'Закрытые'][_orderFilter], maxLines: 1, overflow: TextOverflow.ellipsis)),
+                                const Icon(Icons.arrow_drop_down),
+                              ]),
+                            ),
                           ),
                         ),
-                    ],
-                  ),
-                ),
-              ],
+                      ),
+                    ),
+                  ],
+                ],
+              ),
             ],
           ),
         ),
@@ -1115,8 +1457,7 @@ class _OrdersClientsScreenState extends State<OrdersClientsScreen> {
           EmptyAtelierState(
             icon: Icons.shopping_bag_outlined,
             title: 'Заказов пока нет',
-            description:
-                'Создайте первый заказ с несколькими позициями, предоплатой и печатной сметой в PDF.',
+            description: '',
             actionLabel: 'Создать заказ',
             onAction: () => _openOrderEditor(context),
           ),
@@ -1270,13 +1611,14 @@ class _OrdersClientsScreenState extends State<OrdersClientsScreen> {
                   ),
                 ),
               const SizedBox(height: 8),
-              Row(
+              Wrap(
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
                   Text(
                     pluralOrders(clientOrders.length),
                     style: TextStyle(fontSize: 12, color: p.textMuted),
                   ),
-                  const Spacer(),
                   TextButton.icon(
                     onPressed: () => _showTopUpDepositDialog(ctx, store, c),
                     icon: const Icon(Icons.add_card, size: 16),
@@ -1297,6 +1639,7 @@ class _OrderItemRowEditor extends StatefulWidget {
     super.key,
     required this.item,
     required this.recipes,
+    required this.inventory,
     required this.currency,
     required this.onChanged,
     required this.onRemove,
@@ -1304,6 +1647,7 @@ class _OrderItemRowEditor extends StatefulWidget {
 
   final OrderItem item;
   final List<Recipe> recipes;
+  final List<InventoryItem> inventory;
   final String currency;
   final ValueChanged<OrderItem> onChanged;
   final VoidCallback onRemove;
@@ -1313,6 +1657,7 @@ class _OrderItemRowEditor extends StatefulWidget {
 }
 
 class _OrderItemRowEditorState extends State<_OrderItemRowEditor> {
+  int _packDropdownRevision = 0;
   late TextEditingController _titleCtrl;
   late TextEditingController _qtyCtrl;
   late TextEditingController _weightCtrl;
@@ -1340,8 +1685,106 @@ class _OrderItemRowEditorState extends State<_OrderItemRowEditor> {
 
   void _emit(OrderItem next) => widget.onChanged(next);
 
+  void _selectPack(Recipe rec, RecipePackVariant variant) {
+    if (variant.id.trim().isEmpty || variant.label.trim().isEmpty) {
+      showAtelierMessage(context, 'У фасовки нет названия или идентификатора. Исправьте её в рецепте.', isError: true);
+      return;
+    }
+    if (!variant.qtyOrGrams.isFinite || variant.qtyOrGrams <= 0 || variant.qtyOrGrams > 1000000) {
+      showAtelierMessage(context, 'Проверьте размер фасовки в рецепте.', isError: true);
+      return;
+    }
+    if (variant.mode == 'pieces' &&
+        (!variant.qtyOrGrams.isFinite || variant.qtyOrGrams != variant.qtyOrGrams.roundToDouble())) {
+      showAtelierMessage(context, 'Укажите целое количество штук в фасовке.', isError: true);
+      return;
+    }
+    final batchProductionCost = recipeBatchProductionCostCents(rec);
+    if (batchProductionCost == null) {
+      showAtelierMessage(context, 'Себестоимость не совпадает с составом и тарифами рецепта. Проверьте расчёт рецепта.', isError: true);
+      return;
+    }
+    final inventoryById = {
+      for (final item in widget.inventory) item.id: item,
+    };
+    final linkedPackagingCost = resolvePackagingCostCents(
+      link: variant.packaging,
+      manualCents: variant.packagingCents,
+      inventoryById: inventoryById,
+    );
+    if (linkedPackagingCost == null) {
+      showAtelierMessage(context, 'Упаковка фасовки не найдена на складе или единицы несовместимы. Исправьте привязку в рецепте.', isError: true);
+      return;
+    }
+    final calculation = calculatePackVariant(
+      recipe: rec,
+      variant: variant,
+      batchProductionCostCents: batchProductionCost,
+      packagingCostCents: linkedPackagingCost,
+    );
+    if (calculation == null) {
+      showAtelierMessage(context, 'Не удалось рассчитать фасовку. Проверьте выход рецепта и размер фасовки.', isError: true);
+      return;
+    }
+    final packagingLines = <PackagingUsageSnapshot>[];
+    if (variant.packaging != null) {
+      final line = buildPackagingUsageSnapshot(
+        link: variant.packaging,
+        manualCents: 0,
+        label: variant.label,
+        inventoryById: inventoryById,
+      );
+      if (line == null) {
+        showAtelierMessage(context, 'Упаковка фасовки не найдена на складе или единицы несовместимы.', isError: true);
+        return;
+      }
+      packagingLines.add(line);
+    } else if (variant.packagingCents > 0) {
+      packagingLines.add(PackagingUsageSnapshot(
+        name: variant.label,
+        qty: 0,
+        unit: '',
+        manualCostCents: variant.packagingCents,
+      ));
+    }
+    RecipeSnapshot snapshot;
+    try {
+      snapshot = buildRecipeSnapshot(rec, allRecipes: widget.recipes);
+    } on StateError catch (error) {
+      showAtelierMessage(context, error.message, isError: true);
+      return;
+    }
+    final margin = rec.marginPercent.isFinite ? rec.marginPercent.clamp(0, 10000) : 0;
+    final price = calculation.priceCents ?? (calculation.costCents * (1 + margin / 100)).round();
+    final title = '${rec.title} · ${variant.label}';
+    _titleCtrl.text = title;
+    _weightCtrl.text = calculation.unitWeightGrams
+        .toStringAsFixed(3)
+        .replaceFirst(RegExp(r'\.?0+$'), '');
+    _priceCtrl.text = centsToRubInput(price);
+    _emit(widget.item.copyWith(
+      recipeId: rec.id,
+      recipeTitle: title,
+      weightGrams: calculation.unitWeightGrams,
+      costCents: calculation.costCents,
+      priceCents: price,
+      packVariantId: variant.id,
+      packVariantLabel: variant.label,
+      packVariantMode: variant.mode,
+      packVariantQuantity: variant.qtyOrGrams,
+      packagingLines: packagingLines,
+      recipeSnapshot: snapshot,
+    ));
+    if (calculation.priceCents == null) {
+      showAtelierMessage(context, 'Цена рассчитана по наценке рецепта. Её можно изменить.');
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
+    final selectedRecipe = widget.recipes.cast<Recipe?>().firstWhere(
+      (recipe) => recipe!.id == widget.item.recipeId, orElse: () => null,
+    );
     return AtelierCard(
       padding: const EdgeInsets.all(10),
       child: Column(
@@ -1352,6 +1795,7 @@ class _OrderItemRowEditorState extends State<_OrderItemRowEditor> {
               Expanded(
                 child: widget.recipes.isNotEmpty
                     ? DropdownButtonFormField<String>(
+                        isExpanded: true,
                         initialValue: widget.recipes
                                 .any((r) => r.id == widget.item.recipeId)
                             ? widget.item.recipeId
@@ -1373,28 +1817,32 @@ class _OrderItemRowEditorState extends State<_OrderItemRowEditor> {
                               .cast<Recipe?>()
                               .firstWhere((r) => r!.id == val, orElse: () => null);
                           if (rec != null) {
+                            RecipeSnapshot? selectedSnapshot;
+                            try {
+                              selectedSnapshot = buildRecipeSnapshot(rec, allRecipes: widget.recipes);
+                            } on StateError catch (error) {
+                              showAtelierMessage(context, error.message, isError: true);
+                              return;
+                            }
                             _titleCtrl.text = rec.title;
                             _weightCtrl.text = rec.yieldGrams.round().toString();
                             _priceCtrl.text =
                                 centsToRubInput(rec.recommendedPriceCents);
-                            _emit(OrderItem(
-                              id: widget.item.id,
+                            _emit(widget.item.copyWith(
                               recipeId: rec.id,
                               recipeTitle: rec.title,
-                              qty: widget.item.qty,
                               weightGrams: rec.yieldGrams,
                               priceCents: rec.recommendedPriceCents,
                               costCents: rec.costCents,
+                              clearPackVariant: true,
+                              recipeSnapshot: selectedSnapshot,
                             ));
                           } else {
-                            _emit(OrderItem(
-                              id: widget.item.id,
+                            _emit(widget.item.copyWith(
                               recipeId: '',
                               recipeTitle: _titleCtrl.text,
-                              qty: widget.item.qty,
-                              weightGrams: widget.item.weightGrams,
-                              priceCents: widget.item.priceCents,
-                              costCents: widget.item.costCents,
+                              clearPackVariant: true,
+                              clearRecipeSnapshot: true,
                             ));
                           }
                         },
@@ -1405,15 +1853,9 @@ class _OrderItemRowEditorState extends State<_OrderItemRowEditor> {
                           labelText: 'Название позиции',
                           isDense: true,
                         ),
-                        onChanged: (v) => _emit(OrderItem(
-                          id: widget.item.id,
-                          recipeId: widget.item.recipeId,
-                          recipeTitle: v,
-                          qty: widget.item.qty,
-                          weightGrams: widget.item.weightGrams,
-                          priceCents: widget.item.priceCents,
-                          costCents: widget.item.costCents,
-                        )),
+                        onChanged: (v) => _emit(
+                          widget.item.copyWith(recipeTitle: v),
+                        ),
                       ),
               ),
               IconButton(
@@ -1422,6 +1864,58 @@ class _OrderItemRowEditorState extends State<_OrderItemRowEditor> {
               ),
             ],
           ),
+          if (selectedRecipe != null && (selectedRecipe.packVariants.isNotEmpty || widget.item.packVariantId != null)) ...[
+            const SizedBox(height: 8),
+            Row(children: [
+              Expanded(child: DropdownButtonFormField<String>(
+                key: ValueKey('pack-${widget.item.id}-${widget.item.packVariantId ?? 'none'}-${widget.item.packVariantLabel ?? ''}-$_packDropdownRevision'),
+                isExpanded: true,
+                initialValue: widget.item.packVariantId == null ? '' : 'saved',
+                decoration: const InputDecoration(labelText: 'Фасовка', isDense: true),
+                items: [
+                  DropdownMenuItem(value: widget.item.packVariantId == null ? '' : 'saved',
+                    child: Text(widget.item.packVariantLabel ?? 'Без фасовки', overflow: TextOverflow.ellipsis)),
+                  if (widget.item.packVariantId != null)
+                    const DropdownMenuItem(value: 'batch', child: Text('Без фасовки')),
+                  for (var index = 0; index < selectedRecipe.packVariants.length; index++)
+                    DropdownMenuItem(value: 'pick:$index', child: Text(selectedRecipe.packVariants[index].label, overflow: TextOverflow.ellipsis)),
+                ],
+                onChanged: (value) {
+                  setState(() => _packDropdownRevision++);
+                  if (value == 'batch') {
+                    try {
+                      final snapshot = buildRecipeSnapshot(selectedRecipe, allRecipes: widget.recipes);
+                      _titleCtrl.text = selectedRecipe.title;
+                      _weightCtrl.text = selectedRecipe.yieldGrams.toString();
+                      _priceCtrl.text = centsToRubInput(selectedRecipe.recommendedPriceCents);
+                      _emit(widget.item.copyWith(
+                        recipeTitle: selectedRecipe.title,
+                        weightGrams: selectedRecipe.yieldGrams,
+                        priceCents: selectedRecipe.recommendedPriceCents,
+                        costCents: selectedRecipe.costCents,
+                        recipeSnapshot: snapshot,
+                        clearPackVariant: true,
+                      ));
+                    } on StateError catch (error) {
+                      showAtelierMessage(context, error.message, isError: true);
+                    }
+                    return;
+                  }
+                  if (value == null || !value.startsWith('pick:')) return;
+                  final index = int.tryParse(value.substring(5));
+                  if (index == null || index < 0 || index >= selectedRecipe.packVariants.length) return;
+                  _selectPack(selectedRecipe, selectedRecipe.packVariants[index]);
+                },
+              )),
+              const Tooltip(
+                message: 'Упаковка фасовки входит в себестоимость. Если она привязана к позиции склада, при списании заказа она расходуется по FEFO один раз.',
+                child: Padding(padding: EdgeInsets.all(8), child: Icon(Icons.info_outline, size: 18)),
+              ),
+            ]),
+          ] else if (widget.item.packVariantLabel != null) ...[
+            const SizedBox(height: 8),
+            Text('Фасовка: ${widget.item.packVariantLabel}'),
+          ],
           const SizedBox(height: 8),
           Row(
             children: [
@@ -1433,14 +1927,9 @@ class _OrderItemRowEditorState extends State<_OrderItemRowEditor> {
                   decoration: const InputDecoration(labelText: 'Шт', isDense: true),
                   onChanged: (v) {
                     final q = (int.tryParse(v) ?? 1).clamp(1, 999);
-                    _emit(OrderItem(
-                      id: widget.item.id,
-                      recipeId: widget.item.recipeId,
+                    _emit(widget.item.copyWith(
                       recipeTitle: _titleCtrl.text,
                       qty: q,
-                      weightGrams: widget.item.weightGrams,
-                      priceCents: widget.item.priceCents,
-                      costCents: widget.item.costCents,
                     ));
                   },
                 ),
@@ -1449,18 +1938,14 @@ class _OrderItemRowEditorState extends State<_OrderItemRowEditor> {
               Expanded(
                 child: TextField(
                   controller: _weightCtrl,
+                  readOnly: widget.item.packVariantId != null,
                   keyboardType: TextInputType.number,
                   decoration: const InputDecoration(labelText: 'Вес, г', isDense: true),
                   onChanged: (v) {
                     final w = double.tryParse(v.replaceAll(',', '.')) ?? 0;
-                    _emit(OrderItem(
-                      id: widget.item.id,
-                      recipeId: widget.item.recipeId,
+                    _emit(widget.item.copyWith(
                       recipeTitle: _titleCtrl.text,
-                      qty: widget.item.qty,
                       weightGrams: w,
-                      priceCents: widget.item.priceCents,
-                      costCents: widget.item.costCents,
                     ));
                   },
                 ),
@@ -1473,14 +1958,9 @@ class _OrderItemRowEditorState extends State<_OrderItemRowEditor> {
                   decoration: const InputDecoration(labelText: 'Цена, ₽', isDense: true),
                   onChanged: (v) {
                     final p = parseRubToCents(v);
-                    _emit(OrderItem(
-                      id: widget.item.id,
-                      recipeId: widget.item.recipeId,
+                    _emit(widget.item.copyWith(
                       recipeTitle: _titleCtrl.text,
-                      qty: widget.item.qty,
-                      weightGrams: widget.item.weightGrams,
                       priceCents: p,
-                      costCents: widget.item.costCents,
                     ));
                   },
                 ),

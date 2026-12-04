@@ -227,6 +227,7 @@ class EmptyAtelierState extends StatelessWidget {
               fontWeight: FontWeight.w700,
             ),
           ),
+          if (description.isNotEmpty) ...[
           const SizedBox(height: 6),
           Text(
             description,
@@ -235,6 +236,7 @@ class EmptyAtelierState extends StatelessWidget {
               color: theme.colorScheme.onSurface.withValues(alpha: 0.72),
             ),
           ),
+          ],
           if (actionLabel != null && onAction != null) ...[
             const SizedBox(height: 14),
             FilledButton.icon(

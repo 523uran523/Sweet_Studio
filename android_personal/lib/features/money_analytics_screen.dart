@@ -1,11 +1,13 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+
 import '../core/calculator_core.dart';
 import '../core/money_format.dart';
 import '../core/orders_core.dart';
 import '../data/models.dart';
 import '../state/studio_store.dart';
 import '../ui/atelier_widgets.dart';
+import '../ui/date_range_dialog.dart';
 
 class MoneyAnalyticsScreen extends StatefulWidget {
   const MoneyAnalyticsScreen({super.key});
@@ -19,12 +21,90 @@ class _MoneyAnalyticsScreenState extends State<MoneyAnalyticsScreen> {
   int _periodDays = 30;
   TransactionKind? _txFilter; // null = все операции
 
+  DateTimeRange? _customPeriod;
+
   bool _inPeriod(String iso) {
     if (_periodDays == 0) return true;
-    final start = addDaysIso(todayIsoDate(), -(_periodDays - 1));
-    final dateOnly = iso.length >= 10 ? iso.substring(0, 10) : iso;
-    return dateOnly.compareTo(start) >= 0;
+    if (iso.length < 10) return false;
+    final date = iso.substring(0, 10);
+    final String start;
+    final String end;
+    if (_periodDays == -1) {
+      final range = _customPeriod;
+      if (range == null) return false;
+      start = todayIsoDate(range.start);
+      end = todayIsoDate(range.end);
+    } else {
+      end = todayIsoDate();
+      start = addDaysIso(end, -(_periodDays - 1));
+    }
+    return date.compareTo(start) >= 0 && date.compareTo(end) <= 0;
   }
+
+  Future<void> _choosePeriod(int? value) async {
+    if (value == null) return;
+    if (value != -1) {
+      setState(() => _periodDays = value);
+      return;
+    }
+    final now = DateTime.now();
+    final range = await showCompactDateRangeDialog(
+      context,
+      initialRange: _customPeriod ?? DateTimeRange(start: now.subtract(const Duration(days: 29)), end: now),
+    );
+    if (range != null && mounted) {
+      setState(() {
+        _customPeriod = range;
+        _periodDays = -1;
+      });
+    }
+  }
+
+  Widget _periodSelector() => Padding(
+    padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+    child: InputDecorator(
+      decoration: InputDecoration(
+        isDense: true,
+        contentPadding: const EdgeInsets.symmetric(
+          horizontal: 14,
+          vertical: 12,
+        ),
+        enabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(32),
+          borderSide: BorderSide(color: Theme.of(context).colorScheme.outline),
+        ),
+        focusedBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(32),
+          borderSide: BorderSide(color: Theme.of(context).colorScheme.primary),
+        ),
+      ),
+      child: DropdownButtonHideUnderline(
+        child: DropdownButton<int>(
+          value: _periodDays,
+          borderRadius: BorderRadius.circular(24),
+          isDense: true,
+          isExpanded: true,
+          items: [
+            const DropdownMenuItem(value: 1, child: Text('Сегодня')),
+            const DropdownMenuItem(value: 7, child: Text('7 дней')),
+            const DropdownMenuItem(value: 30, child: Text('30 дней')),
+            const DropdownMenuItem(value: 90, child: Text('90 дней')),
+            DropdownMenuItem(
+              value: -1,
+              child: Text(
+                _periodDays == -1 && _customPeriod != null
+                    ? '${_formatTxDate(todayIsoDate(_customPeriod!.start))} – ${_formatTxDate(todayIsoDate(_customPeriod!.end))}'
+                    : 'Свой период',
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            const DropdownMenuItem(value: 0, child: Text('Всё время')),
+          ],
+          onChanged: _choosePeriod,
+        ),
+      ),
+    ),
+  );
 
   String _formatTxDate(String iso) {
     final dateOnly = iso.length >= 10 ? iso.substring(0, 10) : iso;
@@ -93,9 +173,15 @@ class _MoneyAnalyticsScreenState extends State<MoneyAnalyticsScreen> {
               initialValue: kind,
               decoration: const InputDecoration(labelText: 'Тип'),
               items: const [
-                DropdownMenuItem(value: AccountKind.cash, child: Text('Наличные')),
+                DropdownMenuItem(
+                  value: AccountKind.cash,
+                  child: Text('Наличные'),
+                ),
                 DropdownMenuItem(value: AccountKind.card, child: Text('Карта')),
-                DropdownMenuItem(value: AccountKind.bank, child: Text('Банк / Счёт')),
+                DropdownMenuItem(
+                  value: AccountKind.bank,
+                  child: Text('Банк / Счёт'),
+                ),
               ],
               onChanged: (v) => kind = v ?? kind,
             ),
@@ -103,7 +189,9 @@ class _MoneyAnalyticsScreenState extends State<MoneyAnalyticsScreen> {
             TextField(
               controller: balCtrl,
               keyboardType: TextInputType.number,
-              decoration: const InputDecoration(labelText: 'Начальный остаток, ₽'),
+              decoration: const InputDecoration(
+                labelText: 'Начальный остаток, ₽',
+              ),
             ),
           ],
         ),
@@ -148,7 +236,9 @@ class _MoneyAnalyticsScreenState extends State<MoneyAnalyticsScreen> {
     await showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text(kind == TransactionKind.income ? 'Приход денег' : 'Расход денег'),
+        title: Text(
+          kind == TransactionKind.income ? 'Приход денег' : 'Расход денег',
+        ),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -167,7 +257,9 @@ class _MoneyAnalyticsScreenState extends State<MoneyAnalyticsScreen> {
               initialValue: accountId,
               decoration: const InputDecoration(labelText: 'Счёт'),
               items: store.accounts
-                  .map((a) => DropdownMenuItem(value: a.id, child: Text(a.name)))
+                  .map(
+                    (a) => DropdownMenuItem(value: a.id, child: Text(a.name)),
+                  )
                   .toList(),
               onChanged: (v) => accountId = v ?? accountId,
             ),
@@ -233,7 +325,9 @@ class _MoneyAnalyticsScreenState extends State<MoneyAnalyticsScreen> {
                 initialValue: fromId,
                 decoration: const InputDecoration(labelText: 'Со счёта'),
                 items: store.accounts
-                    .map((a) => DropdownMenuItem(value: a.id, child: Text(a.name)))
+                    .map(
+                      (a) => DropdownMenuItem(value: a.id, child: Text(a.name)),
+                    )
                     .toList(),
                 onChanged: (v) => setDlg(() => fromId = v ?? fromId),
               ),
@@ -242,7 +336,9 @@ class _MoneyAnalyticsScreenState extends State<MoneyAnalyticsScreen> {
                 initialValue: toId,
                 decoration: const InputDecoration(labelText: 'На счёт'),
                 items: store.accounts
-                    .map((a) => DropdownMenuItem(value: a.id, child: Text(a.name)))
+                    .map(
+                      (a) => DropdownMenuItem(value: a.id, child: Text(a.name)),
+                    )
                     .toList(),
                 onChanged: (v) => setDlg(() => toId = v ?? toId),
               ),
@@ -291,15 +387,53 @@ class _MoneyAnalyticsScreenState extends State<MoneyAnalyticsScreen> {
       children: [
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 10, 16, 8),
-          child: SegmentedButton<int>(
-            segments: const [
-              ButtonSegment(value: 0, label: Text('Финансы и Счета')),
-              ButtonSegment(value: 1, label: Text('Аналитика')),
-            ],
-            selected: {_tab},
-            onSelectionChanged: (s) => setState(() => _tab = s.first),
+          child: InputDecorator(
+            decoration: InputDecoration(
+              isDense: true,
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 14,
+                vertical: 12,
+              ),
+              enabledBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(32),
+                borderSide: BorderSide(
+                  color: Theme.of(context).colorScheme.outline,
+                ),
+              ),
+              focusedBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(32),
+                borderSide: BorderSide(
+                  color: Theme.of(context).colorScheme.primary,
+                ),
+              ),
+            ),
+            child: DropdownButtonHideUnderline(
+              child: DropdownButton<int>(
+                borderRadius: BorderRadius.circular(24),
+                isDense: true,
+                value: _tab,
+                isExpanded: true,
+                items: const [
+                  DropdownMenuItem(
+                    value: 0,
+                    child: Text(
+                      'Счета и операции',
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  DropdownMenuItem(
+                    value: 1,
+                    child: Text('Аналитика', overflow: TextOverflow.ellipsis),
+                  ),
+                ],
+                onChanged: (value) {
+                  if (value != null) setState(() => _tab = value);
+                },
+              ),
+            ),
           ),
         ),
+        _periodSelector(),
         Expanded(
           child: _tab == 0
               ? _buildFinanceTab(context, store, p, curr, hide)
@@ -317,9 +451,12 @@ class _MoneyAnalyticsScreenState extends State<MoneyAnalyticsScreen> {
     bool hide,
   ) {
     final reversedIds = netCashTotals(store.moneyTransactions).reversedIds;
+    final periodTransactions = store.moneyTransactions
+        .where((t) => _inPeriod(t.occurredAt))
+        .toList();
     final visibleTx = _txFilter == null
-        ? store.moneyTransactions
-        : store.moneyTransactions.where((t) => t.kind == _txFilter).toList();
+        ? periodTransactions
+        : periodTransactions.where((t) => t.kind == _txFilter).toList();
 
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 96),
@@ -345,8 +482,11 @@ class _MoneyAnalyticsScreenState extends State<MoneyAnalyticsScreen> {
                 width: 170,
                 child: MetricTile(
                   label: acc.name,
-                  value: formatMoneyCents(acc.balanceCents,
-                      hide: hide, currencySymbol: curr),
+                  value: formatMoneyCents(
+                    acc.balanceCents,
+                    hide: hide,
+                    currencySymbol: curr,
+                  ),
                   icon: Icons.account_balance_wallet_outlined,
                 ),
               );
@@ -378,36 +518,64 @@ class _MoneyAnalyticsScreenState extends State<MoneyAnalyticsScreen> {
           ],
         ),
         const SizedBox(height: 16),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: [
-            for (final opt in <TransactionKind?>[
+        Align(
+          alignment: Alignment.centerLeft,
+          child: PopupMenuButton<int>(
+            clipBehavior: Clip.antiAlias,
+            tooltip: 'Фильтр операций',
+            initialValue: <TransactionKind?>[
               null,
               TransactionKind.income,
               TransactionKind.expense,
               TransactionKind.transfer,
-            ])
-              ChoiceChip(
-                label: Text(_txFilterLabel(opt)),
-                selected: _txFilter == opt,
-                onSelected: (_) => setState(() => _txFilter = opt),
+            ].indexOf(_txFilter),
+            onSelected: (index) => setState(() {
+              _txFilter = <TransactionKind?>[
+                null,
+                TransactionKind.income,
+                TransactionKind.expense,
+                TransactionKind.transfer,
+              ][index];
+            }),
+            itemBuilder: (_) => [
+              for (final entry in <TransactionKind?>[
+                null,
+                TransactionKind.income,
+                TransactionKind.expense,
+                TransactionKind.transfer,
+              ].asMap().entries)
+                PopupMenuItem<int>(
+                  value: entry.key,
+                  child: Text(_txFilterLabel(entry.value)),
+                ),
+            ],
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(
+                    child: Text('Операции: ${_txFilterLabel(_txFilter)}'),
+                  ),
+                  const SizedBox(width: 4),
+                  const Icon(Icons.arrow_drop_down),
+                ],
               ),
-          ],
+            ),
+          ),
         ),
         const SizedBox(height: 12),
         SectionHeader(
           title: _txFilter == null
               ? 'Журнал операций (${visibleTx.length})'
-              : 'Журнал операций (${visibleTx.length} из ${store.moneyTransactions.length})',
+              : 'Журнал операций (${visibleTx.length} из ${periodTransactions.length})',
         ),
         const SizedBox(height: 8),
         if (store.moneyTransactions.isEmpty)
           EmptyAtelierState(
             icon: Icons.receipt_outlined,
             title: 'Операций по счетам пока нет',
-            description:
-                'Фиксируйте оплаты заказов, закупки сырья и переводы между счетами.',
+            description: 'Фиксируйте оплаты заказов, закупки сырья и переводы между счетами.',
           )
         else if (visibleTx.isEmpty)
           const Text('Операций выбранного типа пока нет.')
@@ -453,12 +621,15 @@ class _MoneyAnalyticsScreenState extends State<MoneyAnalyticsScreen> {
                           color: tx.kind == TransactionKind.income
                               ? p.success
                               : (tx.kind == TransactionKind.expense
-                                  ? p.danger
-                                  : p.secondary),
+                                    ? p.danger
+                                    : p.secondary),
                         ),
                       ),
                       if ((tx.kind == TransactionKind.income ||
                               tx.kind == TransactionKind.expense) &&
+                          tx.orderId == null &&
+                          tx.category != 'Закупка сырья' &&
+                          tx.category != 'Пополнение депозита' &&
                           !reversedIds.contains(tx.id))
                         TextButton(
                           style: TextButton.styleFrom(
@@ -477,12 +648,25 @@ class _MoneyAnalyticsScreenState extends State<MoneyAnalyticsScreen> {
                               await store.reverseMoneyTransaction(tx.id);
                             } catch (e) {
                               if (context.mounted) {
-                                showAtelierMessage(context, '$e', isError: true);
+                                showAtelierMessage(
+                                  context,
+                                  '$e',
+                                  isError: true,
+                                );
                               }
                             }
                           },
-                          child: const Text('Сторно', style: TextStyle(fontSize: 12)),
-                        ),
+                          child: const Text(
+                            'Сторно',
+                            style: TextStyle(fontSize: 12),
+                          ),
+                        )
+                      else if ((tx.kind == TransactionKind.income ||
+                              tx.kind == TransactionKind.expense) &&
+                          (tx.orderId != null ||
+                              tx.category == 'Закупка сырья' ||
+                              tx.category == 'Пополнение депозита'))
+                        const Text('Связана', style: TextStyle(fontSize: 11)),
                     ],
                   ),
                 ],
@@ -501,25 +685,34 @@ class _MoneyAnalyticsScreenState extends State<MoneyAnalyticsScreen> {
     String curr,
     bool hide,
   ) {
-    final periodTx =
-        store.moneyTransactions.where((t) => _inPeriod(t.occurredAt)).toList();
-    final cash = netCashTotals(periodTx);
-
-    final recognizedOrders = store.orders
-        .where((o) =>
-            (o.status == OrderStatus.delivered ||
-                o.status == OrderStatus.closed) &&
-            _inPeriod(o.dueDate ?? o.createdAt))
+    final periodTx = store.moneyTransactions
+        .where((t) => _inPeriod(t.occurredAt))
         .toList();
-    final recognizedRevenue =
-        recognizedOrders.fold<int>(0, (s, o) => s + o.priceCents);
-    final recognizedCost =
-        recognizedOrders.fold<int>(0, (s, o) => s + o.costCents);
+    final cash = netCashTotals(periodTx, history: store.moneyTransactions);
+
+    final recognizedOrders = store.orders.where((order) {
+      if (!isOrderRevenueRecognized(order)) return false;
+      final date = orderRevenueRecognitionDateIso(order);
+      return date != null && _inPeriod(date);
+    }).toList();
+    final actualDateOrders = recognizedOrders
+        .where((o) => o.deliveredAt != null && o.deliveredAt!.isNotEmpty)
+        .length;
+    final fallbackDateOrders = recognizedOrders.length - actualDateOrders;
+    final recognizedRevenue = recognizedOrders.fold<int>(
+      0,
+      (s, o) => s + o.priceCents,
+    );
+    final recognizedCost = recognizedOrders.fold<int>(
+      0,
+      (s, o) => s + o.costCents,
+    );
     final grossProfit = recognizedRevenue - recognizedCost;
 
     final receivables = store.orders
         .where(
-            (o) => o.status != OrderStatus.cancelled && o.balanceDueCents > 0)
+          (o) => o.status != OrderStatus.cancelled && o.balanceDueCents > 0,
+        )
         .fold<int>(0, (s, o) => s + o.balanceDueCents);
 
     final inventoryValue = store.inventoryItems.fold<int>(
@@ -527,7 +720,8 @@ class _MoneyAnalyticsScreenState extends State<MoneyAnalyticsScreen> {
       (s, it) => s + (it.qtyOnHand * it.avgCostCents).round(),
     );
 
-    final recipeStats = <String, ({String title, int count, int rev, int cost})>{};
+    final recipeStats =
+        <String, ({String title, int count, int rev, int cost})>{};
     for (final ord in recognizedOrders) {
       for (final attr in attributeOrderToRecipes(ord, store.recipes)) {
         final prev = recipeStats[attr.key];
@@ -536,13 +730,13 @@ class _MoneyAnalyticsScreenState extends State<MoneyAnalyticsScreen> {
                 title: attr.title,
                 count: attr.ordersCount,
                 rev: attr.revenueCents,
-                cost: attr.costCents
+                cost: attr.costCents,
               )
             : (
                 title: prev.title,
                 count: prev.count + attr.ordersCount,
                 rev: prev.rev + attr.revenueCents,
-                cost: prev.cost + attr.costCents
+                cost: prev.cost + attr.costCents,
               );
       }
     }
@@ -552,67 +746,67 @@ class _MoneyAnalyticsScreenState extends State<MoneyAnalyticsScreen> {
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 96),
       children: [
-        SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: Row(
-            children: [
-              for (final opt in [
-                (7, '7 дней'),
-                (30, '30 дней'),
-                (90, '90 дней'),
-                (0, 'Всё время'),
-              ])
-                Padding(
-                  padding: const EdgeInsets.only(right: 8),
-                  child: ChoiceChip(
-                    label: Text(opt.$2),
-                    selected: _periodDays == opt.$1,
-                    onSelected: (_) => setState(() => _periodDays = opt.$1),
+        Align(
+          alignment: Alignment.centerRight,
+          child: IconButton(
+            tooltip: 'Как считаются показатели',
+            icon: const Icon(Icons.info_outline),
+            onPressed: () => showDialog<void>(
+              context: context,
+              builder: (dialogContext) => AlertDialog(
+                title: const Text('Как считаются показатели'),
+                content: const SingleChildScrollView(
+                  child: Text(
+                    'Денежный поток — поступления минус расходы по счетам за период, '
+                    'включая предоплаты, доплаты, закупки и возвраты.\n\n'
+                    'Выручка — сумма выданных и закрытых заказов. Период определяется '
+                    'фактической датой выдачи или закрытия. Для старых заказов без '
+                    'фактической даты используется плановая дата выдачи, а если её нет — '
+                    'дата создания. Себестоимость вычитается отдельно при расчёте валовой прибыли.',
                   ),
                 ),
-            ],
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(dialogContext),
+                    child: const Text('Понятно'),
+                  ),
+                ],
+              ),
+            ),
           ),
         ),
-        const SizedBox(height: 10),
-        AtelierCard(
-          color: p.surfaceAlt,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                'Два метода учёта не смешиваются:',
-                style: TextStyle(fontWeight: FontWeight.w700),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                '• Денежный поток = Поступления − Расходы по счетам за период (предоплаты, доплаты, закупки, возвраты).\n'
-                '• Выручка — сумма выданных и закрытых заказов. Период определяется плановой датой выдачи, а если она не указана — датой создания. Себестоимость вычитается отдельно при расчёте валовой прибыли.',
-                style: TextStyle(fontSize: 12, color: p.textMuted),
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 10),
         Row(
           children: [
             Expanded(
               child: MetricTile(
                 label: 'Денежный поток',
-                value: formatMoneyCents(cash.netCents,
-                    hide: hide, currencySymbol: curr),
-                hint:
-                    '+${formatMoneyCents(cash.incomeCents, hide: hide, currencySymbol: curr)} / -${formatMoneyCents(cash.expenseCents, hide: hide, currencySymbol: curr)}',
-                accentColor: cash.netCents >= 0 ? p.success : p.danger,
+                value: cash.unresolvedReversalCount > 0
+                    ? 'Нет данных'
+                    : formatMoneyCents(
+                        cash.netCents,
+                        hide: hide,
+                        currencySymbol: curr,
+                      ),
+                hint: cash.unresolvedReversalCount > 0
+                    ? 'Не найдена исходная операция для сторно.'
+                    : '+${formatMoneyCents(cash.incomeCents, hide: hide, currencySymbol: curr)} / -${formatMoneyCents(cash.expenseCents, hide: hide, currencySymbol: curr)}',
+                accentColor: cash.unresolvedReversalCount > 0
+                    ? p.warning
+                    : (cash.netCents >= 0 ? p.success : p.danger),
               ),
             ),
             const SizedBox(width: 10),
             Expanded(
               child: MetricTile(
                 label: 'Признанная выручка',
-                value: formatMoneyCents(recognizedRevenue,
-                    hide: hide, currencySymbol: curr),
+                value: formatMoneyCents(
+                  recognizedRevenue,
+                  hide: hide,
+                  currencySymbol: curr,
+                ),
                 hint:
-                    'Валовая прибыль: ${formatMoneyCents(grossProfit, hide: hide, currencySymbol: curr)}',
+                    'Валовая прибыль: ${formatMoneyCents(grossProfit, hide: hide, currencySymbol: curr)}\n'
+                    'Факт. дата: $actualDateOrders · старые (план/создание): $fallbackDateOrders',
                 accentColor: p.primary,
               ),
             ),
@@ -624,8 +818,11 @@ class _MoneyAnalyticsScreenState extends State<MoneyAnalyticsScreen> {
             Expanded(
               child: MetricTile(
                 label: 'Дебиторка клиентов',
-                value: formatMoneyCents(receivables,
-                    hide: hide, currencySymbol: curr),
+                value: formatMoneyCents(
+                  receivables,
+                  hide: hide,
+                  currencySymbol: curr,
+                ),
                 hint: 'Неоплаченный остаток по заказам',
                 accentColor: receivables > 0 ? p.warning : p.success,
               ),
@@ -634,8 +831,11 @@ class _MoneyAnalyticsScreenState extends State<MoneyAnalyticsScreen> {
             Expanded(
               child: MetricTile(
                 label: 'Оценка кладовой',
-                value: formatMoneyCents(inventoryValue,
-                    hide: hide, currencySymbol: curr),
+                value: formatMoneyCents(
+                  inventoryValue,
+                  hide: hide,
+                  currencySymbol: curr,
+                ),
                 hint: '${store.inventoryItems.length} позиций',
               ),
             ),
@@ -645,7 +845,9 @@ class _MoneyAnalyticsScreenState extends State<MoneyAnalyticsScreen> {
         SectionHeader(title: 'Топ рецептов по выручке'),
         const SizedBox(height: 8),
         if (topRecipes.isEmpty)
-          const Text('Выдайте или закройте хотя бы один заказ для рейтинга рецептов.')
+          const Text(
+            'Выдайте или закройте хотя бы один заказ для рейтинга рецептов.',
+          )
         else
           for (final r in topRecipes.take(5)) ...[
             AtelierCard(
@@ -655,8 +857,10 @@ class _MoneyAnalyticsScreenState extends State<MoneyAnalyticsScreen> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(r.title,
-                            style: const TextStyle(fontWeight: FontWeight.w700)),
+                        Text(
+                          r.title,
+                          style: const TextStyle(fontWeight: FontWeight.w700),
+                        ),
                         Text(
                           '${r.count} шт · себест. ${formatMoneyCents(r.cost, hide: hide, currencySymbol: curr)}',
                           style: TextStyle(fontSize: 12, color: p.textMuted),

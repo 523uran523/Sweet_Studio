@@ -138,6 +138,14 @@ ThemeData buildAtelierTheme(AtelierPalette p) {
 
   return ThemeData(
     useMaterial3: true,
+    popupMenuTheme: const PopupMenuThemeData(
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.all(Radius.circular(24))),
+    ),
+    menuTheme: const MenuThemeData(
+      style: MenuStyle(
+        shape: WidgetStatePropertyAll(RoundedRectangleBorder(borderRadius: BorderRadius.all(Radius.circular(24)))),
+      ),
+    ),
     brightness: p.brightness,
     colorScheme: scheme,
     scaffoldBackgroundColor: p.background,

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:path/path.dart' as p;
 import '../core/backup_service.dart';
 import '../core/media_store.dart';
 import '../core/money_format.dart';
@@ -12,16 +13,25 @@ import '../data/draft_storage.dart';
 import '../data/models.dart';
 import '../theme/soft_atelier.dart';
 
+class UnfinishedRestoreException implements Exception {
+  const UnfinishedRestoreException();
+  @override
+  String toString() => 'Обнаружены данные незавершённого восстановления. '
+      'Не удаляйте приложение и его данные: требуется восстановление снимка.';
+}
+
 class StudioStore extends ChangeNotifier {
   StudioStore({
     required this.db,
     required this.mediaStore,
     required this.drafts,
+    this.supportDirectoryProvider = getApplicationSupportDirectory,
   });
 
   final AppDatabase db;
   final MediaStore mediaStore;
   final DraftStorage drafts;
+  final Future<Directory> Function() supportDirectoryProvider;
 
   StudioProfile profile = const StudioProfile();
   List<Recipe> recipes = [];
@@ -40,8 +50,26 @@ class StudioStore extends ChangeNotifier {
   List<StudioAlert> alerts = [];
 
   bool isLoaded = false;
+  bool _disposed = false;
+  bool _hadScheduledReminders = false;
+  String? reminderScheduleError;
   bool hideBalances = false;
   int currentTabIndex = 0;
+  String? _pendingOrderId;
+
+  void openOrder(String orderId) {
+    _pendingOrderId = orderId;
+    currentTabIndex = profile.hiddenModules.contains('work') ? 1 : 2;
+    notifyListeners();
+  }
+
+  String? takePendingOrder() {
+    final id = _pendingOrderId;
+    _pendingOrderId = null;
+    return id;
+  }
+
+  bool get hasPendingOrder => _pendingOrderId != null;
 
   // Persistent Home Work Timer
   bool timerRunning = false;
@@ -52,14 +80,48 @@ class StudioStore extends ChangeNotifier {
 
   AtelierPalette get palette => paletteForIndex(profile.themeIndex);
 
-  static Future<StudioStore> bootstrap() async {
-    final db = await AppDatabase.openDefault();
-    final media = await MediaStore.createDefault();
-    final drafts = DraftStorage();
-    final store = StudioStore(db: db, mediaStore: media, drafts: drafts);
-    await store.loadAll();
-    await store.restoreTimerState();
-    return store;
+  static Future<StudioStore> bootstrap({
+    Future<AppDatabase> Function()? openDatabase,
+    Future<MediaStore> Function()? createMedia,
+    Future<Directory> Function()? recoveryDirectory,
+  }) async {
+    // Old versions can leave a rollback snapshot after a process failure.
+    // Its presence is ambiguous: do not open a potentially mixed database.
+    if (openDatabase == null || recoveryDirectory != null) {
+      final support = await (recoveryDirectory ?? getApplicationSupportDirectory)();
+      if (await support.exists()) {
+        await for (final entity in support.list(followLinks: false)) {
+          if (p.basename(entity.path).startsWith('pre_restore_safety_')) {
+            throw const UnfinishedRestoreException();
+          }
+        }
+      }
+    }
+    final db = await (openDatabase ?? AppDatabase.openDefault)();
+    StudioStore? store;
+    try {
+      final media = await (createMedia ?? MediaStore.createDefault)();
+      final drafts = DraftStorage();
+      store = StudioStore(db: db, mediaStore: media, drafts: drafts);
+      await store.loadAll();
+      if (!store.profile.localNotificationsEnabled && !kIsWeb &&
+          defaultTargetPlatform == TargetPlatform.android) {
+        try {
+          // A restored profile can disable notifications while older alarms exist.
+          await LocalReminderService.instance.syncScheduledReminders(
+            profile: store.profile, orders: store.orders, workItems: store.workItems,
+          );
+        } catch (_) {
+          store.reminderScheduleError = 'Не удалось очистить старое расписание уведомлений.';
+        }
+      }
+      await store.restoreTimerState();
+      return store;
+    } catch (_) {
+      store?.dispose();
+      try { await db.close(); } catch (_) { /* Preserve the startup error. */ }
+      rethrow;
+    }
   }
 
   Future<void> loadAll() async {
@@ -87,6 +149,23 @@ class StudioStore extends ChangeNotifier {
     );
     isLoaded = true;
     notifyListeners();
+    if ((profile.localNotificationsEnabled || _hadScheduledReminders) && !kIsWeb &&
+        defaultTargetPlatform == TargetPlatform.android) {
+      _hadScheduledReminders = profile.localNotificationsEnabled;
+      unawaited(LocalReminderService.instance.syncScheduledReminders(
+        profile: profile, orders: orders, workItems: workItems,
+      ).then((_) {
+        if (!_disposed && reminderScheduleError != null) {
+          reminderScheduleError = null;
+          notifyListeners();
+        }
+      }, onError: (Object error) {
+        if (!_disposed) {
+          reminderScheduleError = 'Не удалось обновить расписание. Проверьте разрешение Android и часовой пояс.';
+          notifyListeners();
+        }
+      }));
+    }
   }
 
   void setTab(int idx) {
@@ -107,6 +186,9 @@ class StudioStore extends ChangeNotifier {
     required int themeIndex,
     required bool withDemoData,
   }) async {
+    if (profile.onboardingCompleted) {
+      throw StateError('Начальная настройка уже завершена. Существующие данные сохранены.');
+    }
     if (withDemoData) {
       await db.seedDemoData();
     } else {
@@ -133,12 +215,6 @@ class StudioStore extends ChangeNotifier {
     await db.clearAllBusinessData(isDemoMode: false);
     await drafts.clearKey(DraftStorage.orderDraftKey);
     await drafts.clearKey(DraftStorage.recipeDraftKey);
-    await loadAll();
-  }
-
-  Future<void> loadDemoWorkspace() async {
-    await mediaStore.clearAllMedia();
-    await db.seedDemoData();
     await loadAll();
   }
 
@@ -230,6 +306,7 @@ class StudioStore extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     _uiTick?.cancel();
     super.dispose();
   }
@@ -278,6 +355,11 @@ class StudioStore extends ChangeNotifier {
 
   Future<void> deductOrderStockFefo(String orderId) async {
     await db.deductOrderStockFefo(orderId);
+    await loadAll();
+  }
+
+  Future<void> reverseOrderStockFefo(String orderId) async {
+    await db.reverseOrderStockFefo(orderId);
     await loadAll();
   }
 
@@ -543,14 +625,12 @@ class StudioStore extends ChangeNotifier {
   }
 
   Future<void> restoreFromInspection(BackupInspection inspection) async {
-    final tempDir = await getTemporaryDirectory();
-    await BackupService.restoreFromInspection(
-      inspection: inspection,
-      targetDb: db,
-      targetMedia: mediaStore,
-      tempRoot: tempDir,
+    // Fail closed until restart-safe recovery and exclusive access are wired in.
+    // Inspection and export remain available; no live files are modified here.
+    throw StateError(
+      'Восстановление временно недоступно: требуется защита данных при прерывании. '
+      'Текущие данные не изменены, сохраните ZIP для будущего восстановления.',
     );
-    await loadAll();
   }
 
   Future<bool> enableAndNotifyLocalReminders() async {
@@ -558,6 +638,13 @@ class StudioStore extends ChangeNotifier {
     final updated = profile.copyWith(localNotificationsEnabled: granted);
     await db.saveProfile(updated);
     await loadAll();
+    try {
+      await LocalReminderService.instance.syncScheduledReminders(
+        profile: profile, orders: orders, workItems: workItems,
+      );
+    } catch (_) {
+      return false;
+    }
     if (granted && alerts.isNotEmpty) {
       await LocalReminderService.instance.showSummaryNotification(
         studioName: profile.studioName,

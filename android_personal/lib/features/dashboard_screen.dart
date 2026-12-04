@@ -6,6 +6,7 @@ import '../core/notifications_core.dart';
 import '../data/models.dart';
 import '../state/studio_store.dart';
 import '../ui/atelier_widgets.dart';
+import '../ui/date_range_dialog.dart';
 
 class DashboardScreen extends StatefulWidget {
   const DashboardScreen({
@@ -24,14 +25,53 @@ class DashboardScreen extends StatefulWidget {
 }
 
 class _DashboardScreenState extends State<DashboardScreen> {
-  int _periodDays = 30; // 1 = today, 7, 30, 0 = all
+  int _periodDays = 30; // -1 = custom, 0 = all, otherwise trailing days
+  DateTimeRange? _customPeriod;
 
   bool _inPeriod(String iso) {
     if (_periodDays == 0) return true;
+    final dateOnly = iso.length >= 10 ? iso.substring(0, 10) : iso;
+    if (_periodDays == -1) {
+      final range = _customPeriod;
+      if (range == null) return false;
+      return dateOnly.compareTo(todayIsoDate(range.start)) >= 0 &&
+          dateOnly.compareTo(todayIsoDate(range.end)) <= 0;
+    }
     final today = todayIsoDate();
     final start = addDaysIso(today, -(_periodDays - 1));
-    final dateOnly = iso.length >= 10 ? iso.substring(0, 10) : iso;
-    return dateOnly.compareTo(start) >= 0;
+    return dateOnly.compareTo(start) >= 0 && dateOnly.compareTo(today) <= 0;
+  }
+
+  String get _periodLabel {
+    switch (_periodDays) {
+      case 1: return 'Сегодня';
+      case 7: return '7 дней';
+      case 30: return '30 дней';
+      case -1:
+        final range = _customPeriod;
+        if (range == null) return 'Свой период';
+        String date(DateTime d) => '${d.day.toString().padLeft(2, '0')}.${d.month.toString().padLeft(2, '0')}.${d.year}';
+        return '${date(range.start)} – ${date(range.end)}';
+      default: return 'Всё время';
+    }
+  }
+
+  Future<void> _selectPeriod(int value) async {
+    if (value != -1) {
+      setState(() => _periodDays = value);
+      return;
+    }
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final picked = await showCompactDateRangeDialog(
+      context,
+      initialRange: _customPeriod ?? DateTimeRange(start: today.subtract(const Duration(days: 29)), end: today),
+    );
+    if (!mounted || picked == null) return;
+    setState(() {
+      _customPeriod = picked;
+      _periodDays = -1;
+    });
   }
 
   String _formatDuration(int totalSeconds) {
@@ -52,11 +92,13 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
     final periodTx =
         store.moneyTransactions.where((t) => _inPeriod(t.occurredAt)).toList();
-    final cashSummary = netCashTotals(periodTx);
+    final cashSummary = netCashTotals(periodTx, history: store.moneyTransactions);
 
-    final recognizedOrders = store.orders.where((o) =>
-        (o.status == OrderStatus.delivered || o.status == OrderStatus.closed) &&
-        _inPeriod(o.dueDate ?? o.createdAt));
+    final recognizedOrders = store.orders.where((o) {
+      if (!isOrderRevenueRecognized(o)) return false;
+      final date = orderRevenueRecognitionDateIso(o);
+      return date != null && _inPeriod(date);
+    });
     final recognizedRevenue =
         recognizedOrders.fold<int>(0, (s, o) => s + o.priceCents);
 
@@ -106,10 +148,21 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  'Вы можете изучать расчёты, заказы и FEFO-партии на тестовом наборе или очистить его в 1 нажатие.',
+                  'Вы можете изучать тестовый набор. При очистке удалятся все данные этой базы, включая добавленные вами записи и фотографии.',
                   style: TextStyle(fontSize: 12, color: p.textMuted),
                 ),
                 const SizedBox(height: 10),
+                OutlinedButton.icon(
+                  onPressed: () async {
+                    await store.updateProfile(store.profile.copyWith(isDemoMode: false));
+                    if (context.mounted) {
+                      showAtelierMessage(context, 'Все записи и фотографии сохранены.');
+                    }
+                  },
+                  icon: const Icon(Icons.save_outlined, size: 18),
+                  label: const Text('Оставить все данные'),
+                ),
+                const SizedBox(height: 8),
                 OutlinedButton.icon(
                   onPressed: () async {
                     final confirmed = await showDialog<bool>(
@@ -117,7 +170,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       builder: (ctx) => AlertDialog(
                         title: const Text('Очистить демо-данные?'),
                         content: const Text(
-                          'Все тестовые рецепты, заказы, клиенты и операции будут удалены, останется чистая база с кассой «Наличные».',
+                          'Будут удалены все рецепты, заказы, клиенты, операции и фотографии в этой базе, в том числе добавленные вами. Сначала сохраните резервную копию. Останется чистая база с кассой «Наличные».',
                         ),
                         actions: [
                           TextButton(
@@ -148,25 +201,36 @@ class _DashboardScreenState extends State<DashboardScreen> {
         ],
 
         // Period selector
-        SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: Row(
-            children: [
-              for (final opt in [
-                (1, 'Сегодня'),
-                (7, '7 дней'),
-                (30, '30 дней'),
-                (0, 'Всё время'),
-              ])
-                Padding(
-                  padding: const EdgeInsets.only(right: 8),
-                  child: ChoiceChip(
-                    label: Text(opt.$2),
-                    selected: _periodDays == opt.$1,
-                    onSelected: (_) => setState(() => _periodDays = opt.$1),
-                  ),
-                ),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: PopupMenuButton<int>(
+            tooltip: 'Период показателей',
+            clipBehavior: Clip.antiAlias,
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+            initialValue: _periodDays,
+            onSelected: _selectPeriod,
+            itemBuilder: (_) => const [
+              PopupMenuItem(value: 1, child: Text('Сегодня')),
+              PopupMenuItem(value: 7, child: Text('7 дней')),
+              PopupMenuItem(value: 30, child: Text('30 дней')),
+              PopupMenuItem(value: -1, child: Text('Свой период')),
+              PopupMenuItem(value: 0, child: Text('Всё время')),
             ],
+            child: Material(
+              color: p.surface,
+              shape: StadiumBorder(side: BorderSide(color: p.border)),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 48),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                  child: Row(mainAxisSize: MainAxisSize.min, children: [
+                    Flexible(child: Text(_periodLabel, maxLines: 1, overflow: TextOverflow.ellipsis)),
+                    const SizedBox(width: 8),
+                    const Icon(Icons.arrow_drop_down),
+                  ]),
+                ),
+              ),
+            ),
           ),
         ),
         const SizedBox(height: 12),
@@ -177,16 +241,16 @@ class _DashboardScreenState extends State<DashboardScreen> {
             Expanded(
               child: MetricTile(
                 label: 'Денежный поток',
-                value: formatMoneyCents(
-                  cashSummary.netCents,
-                  hide: hide,
-                  currencySymbol: curr,
-                ),
-                hint:
-                    'Приход: ${formatMoneyCents(cashSummary.incomeCents, hide: hide, currencySymbol: curr)}',
+                value: cashSummary.unresolvedReversalCount > 0
+                    ? 'Нет данных'
+                    : formatMoneyCents(cashSummary.netCents, hide: hide, currencySymbol: curr),
+                hint: cashSummary.unresolvedReversalCount > 0
+                    ? 'Не найдена исходная операция для сторно.'
+                    : 'Приход: ${formatMoneyCents(cashSummary.incomeCents, hide: hide, currencySymbol: curr)}',
                 icon: Icons.account_balance_wallet_outlined,
-                accentColor:
-                    cashSummary.netCents >= 0 ? p.success : p.danger,
+                accentColor: cashSummary.unresolvedReversalCount > 0
+                    ? p.warning
+                    : (cashSummary.netCents >= 0 ? p.success : p.danger),
                 onTap: widget.onOpenFinance,
               ),
             ),
@@ -257,11 +321,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       style: TextStyle(fontWeight: FontWeight.w700),
                     ),
                   ),
-                  Text(
-                    'Сегодня: ${pluralMinutes(todayMinutes)}',
-                    style: TextStyle(fontSize: 12, color: p.textMuted),
-                  ),
                 ],
+              ),
+              Text(
+                'Сегодня: ${pluralMinutes(todayMinutes)}',
+                style: TextStyle(fontSize: 12, color: p.textMuted),
               ),
               const SizedBox(height: 10),
               Wrap(

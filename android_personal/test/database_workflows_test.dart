@@ -13,6 +13,49 @@ void main() {
     );
   }
 
+  test('linked order, deposit and purchase operations cannot be reversed independently', () async {
+    final db = await openTestDb();
+    addTearDown(db.close);
+    await db.ensureDefaultCashAccount();
+    await db.upsertClient(const Client(id: 'client', name: 'Клиент'));
+    await db.upsertOrder(const Order(
+      id: 'order', orderNumber: '1', title: 'Торт', clientId: 'client',
+      clientName: 'Клиент', priceCents: 10000, costCents: 0,
+      createdAt: '2026-11-30T12:00:00',
+    ));
+    await db.recordOrderPayment(orderId: 'order', accountId: 'acc_cash', amountCents: 5000);
+    final orderTx = (await db.getMoneyTransactions()).firstWhere((t) => t.orderId == 'order');
+    await expectLater(() => db.reverseMoneyTransaction(orderTx.id), throwsA(isA<StateError>()));
+    expect((await db.getOrders()).single.paidCents, 5000);
+    expect((await db.getAccounts()).single.balanceCents, 5000);
+
+    await db.topUpClientDeposit(clientId: 'client', accountId: 'acc_cash', amountCents: 1000);
+    final depositTx = (await db.getMoneyTransactions()).firstWhere((t) => t.category == 'Пополнение депозита');
+    await expectLater(() => db.reverseMoneyTransaction(depositTx.id), throwsA(isA<StateError>()));
+    expect((await db.getClients()).single.depositCents, 1000);
+    expect((await db.getAccounts()).single.balanceCents, 6000);
+
+    const depositOrder = Order(
+      id: 'deposit_order', orderNumber: '2', title: 'Пирожное', clientId: 'client',
+      clientName: 'Клиент', priceCents: 3000, costCents: 0,
+      createdAt: '2026-11-30T12:00:00',
+    );
+    await db.upsertOrder(depositOrder);
+    await db.payOrderWithDeposit(orderId: depositOrder.id);
+    expect((await db.getOrders()).firstWhere((o) => o.id == depositOrder.id).paidCents, 1000);
+    await expectLater(() => db.upsertOrder(depositOrder), throwsA(isA<StateError>()));
+    await expectLater(() => db.deleteOrder(depositOrder.id), throwsA(isA<StateError>()));
+    expect((await db.getClients()).single.depositCents, 0);
+
+    await db.upsertPurchase(const Purchase(id: 'purchase', supplierName: 'Поставщик',
+      itemName: 'Мука', qty: 1, unit: 'кг', priceCents: 2000));
+    await db.receivePurchase(purchaseId: 'purchase', accountId: 'acc_cash', payFromAccount: true);
+    final purchaseTx = (await db.getMoneyTransactions()).firstWhere((t) => t.category == 'Закупка сырья');
+    await expectLater(() => db.reverseMoneyTransaction(purchaseTx.id), throwsA(isA<StateError>()));
+    expect((await db.getAccounts()).single.balanceCents, 4000);
+    expect((await db.getPurchases()).single.status, PurchaseStatus.received);
+  });
+
   test('repeated nested recipe consumes every branch', () async {
     final db = await openTestDb();
     addTearDown(db.close);

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+
 import '../core/notifications_core.dart';
 import '../state/studio_store.dart';
 import '../ui/atelier_widgets.dart';
@@ -71,26 +72,36 @@ class _ShellScreenState extends State<ShellScreen> {
                     final col = a.severity == AlertSeverity.critical
                         ? p.danger
                         : (a.severity == AlertSeverity.warning
-                            ? p.warning
-                            : p.primary);
+                              ? p.warning
+                              : p.primary);
                     return AtelierCard(
                       child: Row(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Icon(Icons.notifications_active_outlined,
-                              color: col, size: 18),
+                          Icon(
+                            Icons.notifications_active_outlined,
+                            color: col,
+                            size: 18,
+                          ),
                           const SizedBox(width: 10),
                           Expanded(
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                Text(a.title,
-                                    style: const TextStyle(
-                                        fontWeight: FontWeight.w700,
-                                        fontSize: 13)),
-                                Text(a.detail,
-                                    style: TextStyle(
-                                        fontSize: 12, color: p.textMuted)),
+                                Text(
+                                  a.title,
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w700,
+                                    fontSize: 13,
+                                  ),
+                                ),
+                                Text(
+                                  a.detail,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: p.textMuted,
+                                  ),
+                                ),
                               ],
                             ),
                           ),
@@ -118,24 +129,25 @@ class _ShellScreenState extends State<ShellScreen> {
           final foundOrders = q.isEmpty
               ? const []
               : store.orders
-                  .where((o) =>
-                      '${o.orderNumber} ${o.clientName} ${o.title}'
+                    .where(
+                      (o) => '${o.orderNumber} ${o.clientName} ${o.title}'
                           .toLowerCase()
-                          .contains(q))
-                  .take(5)
-                  .toList();
+                          .contains(q),
+                    )
+                    .take(5)
+                    .toList();
           final foundRecipes = q.isEmpty
               ? const []
               : store.recipes
-                  .where((r) => r.title.toLowerCase().contains(q))
-                  .take(5)
-                  .toList();
+                    .where((r) => r.title.toLowerCase().contains(q))
+                    .take(5)
+                    .toList();
           final foundInv = q.isEmpty
               ? const []
               : store.inventoryItems
-                  .where((i) => i.name.toLowerCase().contains(q))
-                  .take(5)
-                  .toList();
+                    .where((i) => i.name.toLowerCase().contains(q))
+                    .take(5)
+                    .toList();
 
           return Padding(
             padding: EdgeInsets.fromLTRB(
@@ -173,7 +185,7 @@ class _ShellScreenState extends State<ShellScreen> {
                       subtitle: Text(o.title),
                       onTap: () {
                         Navigator.pop(ctx);
-                        store.setTab(store.profile.hiddenModules.contains('work') ? 1 : 2);
+                        store.openOrder(o.id);
                       },
                     ),
                   for (final r in foundRecipes)
@@ -184,7 +196,9 @@ class _ShellScreenState extends State<ShellScreen> {
                       subtitle: Text(r.category),
                       onTap: () {
                         Navigator.pop(ctx);
-                        store.setTab(store.profile.hiddenModules.contains('work') ? 2 : 3);
+                        store.setTab(
+                          store.profile.hiddenModules.contains('work') ? 2 : 3,
+                        );
                       },
                     ),
                   for (final inv in foundInv)
@@ -196,7 +210,9 @@ class _ShellScreenState extends State<ShellScreen> {
                       onTap: () {
                         Navigator.pop(ctx);
                         final moreIdx =
-                            store.profile.hiddenModules.contains('work') ? 3 : 4;
+                            store.profile.hiddenModules.contains('work')
+                            ? 3
+                            : 4;
                         _openMoreSection(store, 0, moreIdx);
                       },
                     ),
@@ -270,34 +286,43 @@ class _ShellScreenState extends State<ShellScreen> {
         children: [
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(
-                children: [
-                  if (showInventory)
-                    Padding(
-                      padding: const EdgeInsets.only(right: 8),
-                      child: ChoiceChip(
-                        label: const Text('Кладовая и Выпуск'),
-                        selected: effectiveMoreSub == 0,
-                        onSelected: (_) => setState(() => _moreSubPage = 0),
+            child: InputDecorator(
+              decoration: InputDecoration(isDense: true, contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12), enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(32), borderSide: BorderSide(color: p.border)), focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(32), borderSide: BorderSide(color: p.primary))),
+              child: DropdownButtonHideUnderline(
+                child: DropdownButton<int>(
+                          borderRadius: BorderRadius.circular(24),
+                          isDense: true,
+                  value: effectiveMoreSub,
+                  isExpanded: true,
+                  items: [
+                    if (showInventory)
+                      const DropdownMenuItem(
+                        value: 0,
+                        child: Text(
+                          'Кладовая и выпуск',
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    if (showFinance)
+                      const DropdownMenuItem(
+                        value: 1,
+                        child: Text(
+                          'Финансы и аналитика',
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    const DropdownMenuItem(
+                      value: 2,
+                      child: Text(
+                        'Настройки и справка',
+                        overflow: TextOverflow.ellipsis,
                       ),
                     ),
-                  if (showFinance)
-                    Padding(
-                      padding: const EdgeInsets.only(right: 8),
-                      child: ChoiceChip(
-                        label: const Text('Финансы и Аналитика'),
-                        selected: effectiveMoreSub == 1,
-                        onSelected: (_) => setState(() => _moreSubPage = 1),
-                      ),
-                    ),
-                  ChoiceChip(
-                    label: const Text('Настройки, Бэкап, Справка'),
-                    selected: effectiveMoreSub == 2,
-                    onSelected: (_) => setState(() => _moreSubPage = 2),
-                  ),
-                ],
+                  ],
+                  onChanged: (value) {
+                    if (value != null) setState(() => _moreSubPage = value);
+                  },
+                ),
               ),
             ),
           ),
@@ -305,8 +330,8 @@ class _ShellScreenState extends State<ShellScreen> {
             child: effectiveMoreSub == 0
                 ? const InventoryProductionScreen()
                 : (effectiveMoreSub == 1
-                    ? const MoneyAnalyticsScreen()
-                    : const SettingsHelpScreen()),
+                      ? const MoneyAnalyticsScreen()
+                      : const SettingsHelpScreen()),
           ),
         ],
       ),
